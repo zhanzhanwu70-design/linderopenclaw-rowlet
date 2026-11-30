@@ -467,3 +467,241 @@
 ### 31) 對外投遞記錄（第 31 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
 - 紀錄檔：`memory/keepalive-picturecat-2026-11-29.md`（本檔，第 31 輪，第 22–31 節）＋ `memory/2026-11-29.md`（當日摘要）＋ `MEMORY.md`（新增第 31 輪一節：`[context-overflow-diag]` 欄位與「紅單低估溢出」）。
 - 第 31 輪對外投遞：Discord 團隊頻道 `1482363974119854234`（rowlet 帳號）→ **messageId `1576464251646779477`、deliveryStatus `sent`**（第 31 輪唯一外部寫入；因 delivery.mode=none，最終回覆只進 run log）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+## 第 32 輪巡檢（2026-11-29 16:02 槽）— 新簽章「113 commands exceed the 100-command Discord limit」＋ delegated 駁回第 2 型別 `discord:edit`
+
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 32) 本輪量測（3h 窗＝11-29 13:00–16:02；24h 窗＝11-28 16:02–11-29 16:02）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Picturecat lane：PASS**：`sessions_send` → `agent:picturecat:main` → runId **`e6601421-4dbb-421f-a58c-41e090381121`**、status=ok →「KA_PROBE_1002 = 1 — 無進行中任務，無最近錯誤，Discord 收發正常。」<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Discord 3h 窗零症狀**：startup-not-ready 0／code=1006 0／READY timeout 0／channel exit 0／disconnected 0／health-monitor 0／host timing gap 0／EAI_AGAIN 0／lane wait exceeded 0／`All models failed` 0／`[context-overflow-diag]` 0／delegated 駁回 0；code=1005 8（良性）；lane task error 2 ＋ superseded 2（＝**本 job ping 造成的 picturecat lane 成對**，見第 35 節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **Fleet 54／enabled 46／disabled 8 → ok 37／error 3／skipped 5／none 1**（上輪 ok 34／skipped 8／error 3／none 1）→ **skipped 8→5 是週日中午 quiet-hours 退場**（`bcf270b8 heartbeat-mrmime` 09:01／09:31／10:01 三發 `skipped: quiet-hours` 已過時段自動回綠），**不是新綠牌**。紅單 **3 支不變、零新紅單 3h00m**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **紅單（enabled 且 ce>0，3 支全與上輪同一）**：`88810bfe` BBC News Morning Discussion ce=4（last=error 11-29 07:00，err=「⚠️ ✉️ Message failed」＝ delegated `discord:read` 駁回）／`45ccf4e9` 晨間情報 pipeline ce=1（last=error 11-29 08:00，err=「Context overflow: prompt too large…」）／`6ddc8b4c` PTCGP Meta 三日彙整 ce=1（**stale**：last=error 11-27 11:19 DNS，11-27 之後沒再跑，next=11-30 10:16:28）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **配額牆：昨日 16–18h 主窗今日未重現**。24h 真 429 事件（`status=429`）**72 筆**＝11-28 60／**11-29 12**；今日 12 筆全部落在 00:02:39／00:02:51／03:02:17／05:01:29／05:31:11／06:03:20／07:02:31／07:02:38／08:01:44／08:32:24／09:04:22／**12:03:19**（最後一筆）→ **13:00–16:02 三小時零 429，今日 16h 過半仍是 0** → 昨日 16–18h 的 57 筆主窗**今日確認未重現**（週日負載低）。`All models failed` **14 筆全在 11-28 16:21–17:36**，今日 0。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **`lane wait exceeded` 24h 5 筆，全在 11-28 16:14–16:20**，lane 全部是 **`session:agent:roaringmoon:roaringmoon-morning-pipeline`**（waitedMs 80,231／164,4048／1,765,510／1,768,821／1,877,939）→ 今日 0。⭐ **這個 lane 正是 11-29 08:00 爆 `context_overflow` 的同一個持久具名 session → 排隊逾時與 context 溢出是同一根因（持久 session 既排隊又膨脹）**，先前兩輪分開看沒有把這條線接起來。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **`[context-overflow-diag]` 仍 3 筆、今日無新增**（最後一筆 08:01:59）。⭐ **本輪修正第 31 輪的推論**：`agent:charizard:main` messages 由 322→**320**（**沒在上升**、持平微降）、payload 1.20MB→1.19MB → charizard 那是「**已飽和卡住**」不是「持續長大」；但 `45ccf4e9` 的 `roaringmoon-morning-pipeline` 仍 messages=**1122**、payload **3.84MB**、compactionTokens=1,000,001、**compactionAttempts=0** → 明天 08:00 幾乎必然再爆。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🔴 **selfheal 第 11 天結構性失明**：stamp `memory/discord-selfheal-last-restart.ts` 仍是 **1795727580（11-27 05:13，mtime 同步未動）**；job `d4cd45bc discord-selfheal-after-dreaming` expr 仍是 **`13,43 0-3,5-23 * * *`（04:xx 無槽）**、next=16:13 CST、last=ok、ce=0 → 守門只認 `startup-not-ready`，而昨晚 04:33 是 7 筆 `disconnected`＋9 筆 channel exit、startup-not-ready=0 → **兩個獨立缺口（守門型別 ＋ 排程空窗）都還在**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **DNS：連 32 小時歸零**（EAI_AGAIN 24h 0），但 `resolvectl status enp43s0` 仍是 **`Current Scopes: none`（第 10 次複驗）** → 架構根因未除；`getent hosts api.minimax.io` 仍落在 **IPv6（2600:1417:e800::17d9:b62 / :6b，Akamai）**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **Gateway／Channels**：pid **1069355** 自 11-27 05:13:52 起 **NRestarts=0、連 58h48m**；`openclaw channels status` → **8/8 enabled channel running+connected**（celesteela／charizard／flaaffy／gengar／mrmime／picturecat／roaringmoon／rowlet；greninja disabled/stopped 為長期狀態）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **17 支 skill 缺 description（第 16 輪未修）**：3h 窗 **204 行、唯一 17 檔**；⭐ 本輪首次分出第二型別：`description is required` 156 行 ＋ **`invalid frontmatter: BAD_INDENT: All mapping items must start at the same column` 48 行**（`excel-image-pipeline/SKILL.md`）→ 補 description 只解決前者，BAD_INDENT 要改 YAML 縮排。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **KA 齡輪仍只 2 支在跑**（picturecat ce=0、celesteela ce=0；**gengar KA `9d8b6001` 仍 disabled、ce=10**；charizard／rowlet／roaringmoon 三支長期停用）。🟡 **KA 疊窗 Δ 4.036s（第 50 次）**：picturecat next=**16:02:08.010** vs celesteela next=**16:02:03.974**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **本 job payload 仍是空殼（第 13 輪）**：`message` 僅 `keep-alive test`（18 字元）、agentId=**None**、無 timeoutSeconds、delivery=none、model=minimax-portal/MiniMax-M3、fallbacks=['minimax/MiniMax-M3','minimax-portal/MiniMax-M2.7']。**但姊妹 job `880b5c17` 已被改成 1,188 字的六步 checklist（含 scratch 寫入與工具紀律）＝修法已落地**（見待決事項 #6）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **本 job 收據連續 5 槽完整**（無降級）：11-29 13:02 dur=**256,425ms**／summary **2,001** 字元；10:02 dur=**477,757ms**／2,001；07:02 dur=185,484／2,001；04:02 dur=**781,681ms**／1,829；01:02 dur=187,537／2,001。上一次降級仍是 11-28 19:02（dur 9,386／421 字元）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 33) ⭐⭐ 新簽章 #1：`113 commands exceed the 100-command Discord limit` → 風暴窗內每次重連都丟 per-skill commands<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 簽章原文：`[discord] 113 commands exceed the 100-command Discord limit; removing per-skill commands and keeping /skill.`
+- 24h **24 筆**，**全部**落在 11-29 **04:33:53–04:57:21**（host 凍結風暴窗內的每一次 gateway 重連／重試：04:33:53×5、04:34:35–36×2、04:45:37×1、04:45:55×2、04:48:58×1、04:49:41×1、04:49:46×1、04:53:31×2、04:54:52、04:56:11–04:57:21×7）。
+- ⭐⭐ **意義：這是「配置缺陷只在事故時顯影」的典型**——平時完全無感（runtime 已把超限的 per-skill command 裁掉，bot 照常運作），**一旦主機凍結需要重連，bot 就把 113 個 per-skill slash command 砍到只剩 `/skill`** → **事故最需要指令時指令最缺**。而 selfheal 這條線（守門只認 startup-not-ready）正好抓不到它。
+- 與第 15 輪「17 支 skill 缺 description」同一根源（**skill 膨脹**）但**修法不同**：這要**砍 command 數量**（把 per-skill slash command 收進 `/skill <name>` 子命令，或停用低頻 skill 的 command），不是補 description。runtime 已保留 `/skill`，所以資料面已備妥。
+- 前 31 輪的症狀/紅單型別表**沒有這一型** → 以後看到這行要知道：這不是 Discord 掛掉，是 skill 註冊數量超限。
+
+### 34) 🟡 delegated 駁回第 2 型別：`discord:edit`（不只是 `discord:read`）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 11-29 **04:14:24**：`[ws] ⇄ res ✗ message.action 24ms errorCode=UNAVAILABLE errorMessage=Error: Delegated discord:edit requires the exact current conversation and account for this plugin.`（channel=discord）
+- 第 30 輪只抓到 `discord:read`（24h 6 筆）；**本輪補上 `discord:edit` 型別** → 駁回面至少 read／edit 兩種 action，**修法相同**（cron lane 不能直接 `message action=read/edit` 讀寫 Discord 頻道，改走 REST API／`web_fetch`／宣告 conversation scope）。24h `channel=discord` 的 delegated 駁回共 **28 行**。
+
+### 35) KA ping → 成對 lane task error：第 10 連續輪同秒命中<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪 `sessions_send` 探測的同一毫秒 **16:02:58.324／.324** 爆出成對 `lane task error`：`lane=nested:agent:picturecat:main` ＋ `lane=session:agent:picturecat:main`（durationMs 5/5），error=「prepared model runtime plugin generation was superseded for `~/.openclaw/agents/picturecat/agent`」→ **第 10 輪連續同毫秒命中**；**探測本身 status=ok**（拿到乾淨 pong）→ 症狀無害但成因已近乎坐實：**本 KA job 對 picturecat lane 的 ping 就是觸發者**。⚠️ 僅對 picturecat lane 成立，charizard 的 superseded 另有來源（其 KA 停用中）→ 別泛化。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 24h 口徑：`lane task error` **132 筆**（含所有 lane 失敗型別）／`superseded` **35 筆**（只算 plugin 競態）→ **不是同一母體**。superseded 依 agent 分布：**picturecat 14／mrmime 9／charizard 9／roaringmoon 3**；lane 分布：`cron-nested` 50／`session:agent:mrmime:main:heartbeat` 15／`session:agent:picturecat:main` 7／`session:agent:charizard:main` 7／`nested:agent:picturecat:main` 7。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 36) 04:25 dreaming 槽複驗（與 07:02／10:02／13:02 輪同一槽，非新事件）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 24h 全部 Discord 症狀仍集中在 11-29 **04:27:56–04:54:16**：`host timing gap` 6 筆（凍結 **139,434／142,712／149,173／209,332／241,517／266,529ms**）／`code=1006` 75／`READY wait timed out` 37／`channel exit` 9（charizard／celesteela／gengar／mrmime／rowlet／flaaffy／roaringmoon／picturecat ＋ celesteela）／`health-monitor: restarting (reason: disconnected)` 7／`embedded run agent end` 66／`commands exceed` 24。
+- **13:00–16:02 零新增** → dreaming 風暴只發生在 04:25 那一夜，本日白天沒再發作（第 6 夜未重現）。
+
+### 37) 邊界（本次刻意沒動）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **零改動**：未改任何 cron（排程／payload／model／fallback／timeout／agentId／enabled 全未動）、未改 selfheal expr、未改 selfheal 腳本守門、未改 config/provider/model/channel、**未碰憑證**（含 openai 餘額與被標 disabled 的 auth profile）、未重啟 gateway（Discord 健康 → 無須）、未 reset 任何具名 session（roaringmoon morning-pipeline／charizard main）、未改 DNS/網路設定、未 force-run 任何 job、未重新啟用 `9d8b6001` gengar KA、未補 17 支 skill 的 description、未裁 113 個 command 的數量、未動 `88810bfe`／`45ccf4e9` 的設定。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 探測全唯讀：`sessions_send`（picturecat）、`openclaw channels status`、`openclaw cron list --all --json`、`openclaw cron runs --id`、journalctl --user -u openclaw-gateway（3h／24h 逐項簽章計數）、`systemctl --user show`、`resolvectl status`、`getent hosts`、node 欄位過濾摘要。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **本輪唯一的狀態寫入**：`openclaw cron scratch 02eb0989-891b-43fe-8a6e-dbcb059a4124`（**首次寫**；仿姊妹 job `880b5c17` 的既有做法，私有狀態、不影響排程／payload／delivery）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⚠️ **口徑變更（policy 造成）**：`sqlite3` 讀 `~/.openclaw/openclaw.sqlite` 已被 exec policy 擋下（`external sqlite3 cannot open databases under the active OpenClaw state directory`）→ 本輪 inbound 完成度改以 journal 的 `[discord] embedded run agent end` 計數替代（**3h 0 筆／24h 66 筆**；3h 為 0 是週日午後無 Discord 訊息流入，channels status 顯示 rowlet `in:3h ago`），**與前 31 輪的 `channel_ingress_events` 口徑不可直接比較**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 38) 給 Linder 的待決事項（第 32 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+1. **【最高・新・可先做】裁 113 個 slash command**：`113 > 100` → 風暴窗內每重連一次就丟一次 per-skill commands。修法：(a) 把 per-skill slash command 收進 `/skill <name>` 子命令（runtime 已保留 `/skill`，資料面備妥）、(b) 停用低頻 skill 的 command。**這件事會在下次主機凍結時自動變成真事故**——現在修是預防，不是善後。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+2. **【最高・延續】session 膨脹的「預警＋修復」兩件事**：① **預警**（唯讀、不動設定）：在 watchdog 旁加觀察器，數 `[context-overflow-diag]` 的 `messages=` 與 `providerPayloadBytes=`，`messages>200` 或 `providerPayloadBytes>800KB` 就告警 → 能在紅單出現**之前**抓到 charizard／roaringmoon 這類隱形溢出。② **修復**（需你點頭）：`45ccf4e9` 改 `sessionTarget=isolated` 或每日 08:00 前 reset `roaringmoon-morning-pipeline`（messages=**1122**、payload **3.84MB**）；`agent:charizard:main` 也 reset（messages≈320、payload 1.2MB）。⚠️ **本輪修正**：charizard 的 messages 由 322→320＝**已飽和卡住**不是持續長大 → 預警指標仍有效，但「會逐日變大」的敘述要收回。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+3. **【最高・延續・第 20 輪】DNS 架構根因**：`enp43s0` 仍 `Current Scopes: none`（第 10 次複驗）→ 今日雖連 32 小時零 EAI_AGAIN，結構性原因沒變。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+4. **【最高・延續・第 4 輪】selfheal 守門只認 `startup-not-ready`**：昨晚 04:33 的 7 筆 `disconnected`＋9 筆 channel exit 依然抓不到，且 expr 在 04:xx **無槽** → **第 11 天結構性失明**。本輪再添第 3 個盲點：`113 commands exceed` 這類「配置缺陷」也完全不在守門視野內。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+5. **【高・延續】跨廠 fallback 仍 0**：`openai/*` 全 Auth=no（billing 耗盡）→ 三格 fallback 同一 Token Plan，429 一來三個候選同時死（11-28 16:21／17:31 的 `All models failed` 就是這樣死的）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+6. **【高・延續・第 8 輪】本 job payload 仍是空殼** → **姊妹 job `880b5c17` 已被改成 1,188 字六步 checklist（11-26 19:10 落地，含 scratch 寫入與工具紀律）＝修法已獲你點頭並實作，可直接照抄**：<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+   `openclaw cron edit 02eb0989-891b-43fe-8a6e-dbcb059a4124 --message "<五步巡檢 + 檔名 memory/keepalive-picturecat-YYYY-MM-DD.md + 先寫檔再回覆 + 寫 scratch>" --timeout 1800`（順便把 agentId 設成 picturecat 讓 lane 綁定更明確）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+7. **【高・延續】`88810bfe` 每日 07:00 固定爆**（11-27 timeout／11-28 DNS／11-29 delegated 駁回）→ 明天 11-30 07:00 將是**第 3 天連續爆**；本輪補上 `discord:edit` 這一型別 → 建議改成 (a) 走 REST API 讀頻道、(b) `web_fetch` 抓 API、(c) 宣告 conversation scope。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+8. **【中・延續】KA 齡輪仍只 2 支在跑**（gengar KA ce=10 停用）；**KA 疊窗 Δ 4.036s（第 50 次）** → 建議拉開 ≥15 分鐘（改 anchor 需你點頭）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+9. **【中・延續】17 支 skill 缺 description 第 16 輪未修**（3h 204 行／唯一 17 檔）＋ 1 支 `BAD_INDENT` frontmatter（`excel-image-pipeline`）→ 補單行 description 可消除 156 行噪音，但 BAD_INDENT 要改 YAML 縮排；未授權不動。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+10. **【低・延續】`superseded` 與本 job 的 ping 綁定已第 10 輪坐實**（每輪 ping 都在同毫秒爆出成對 lane task error，探測皆成功）→ 若要根治，查誰在覆寫 `~/.openclaw/agents/<agent>/agent` 的 prepared generation。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 39) 下一輪（11-29 19:02）請確認<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+1. ⭐⭐ **昨日 16–18h 主窗今日 16h 過半仍是 0** → 19:02 槽要確認**整個 16–18h 是否真的零 429**（零＝週日負載確實低；有＝主窗只是延後不是消失）。
+2. ⭐⭐ **`45ccf4e9` 明天 08:00 是否照預期再爆**（session 未 reset → input 仍卡 ~982k）＋ **`88810bfe` 明天 07:00 是否第 3 天連續爆**、且是否換新駁回型別。
+3. ⭐ **113 commands 風暴窗簽章是否再出現**（19:02 槽若無 host timing gap 就不該出現；出現＝主機又在 04:xx 凍結）。
+4. ⭐ **selfheal stamp 是否仍 1795727580（第 12 天）**＋ 04:xx 無槽的結構性缺口。
+5. ⭐ **DNS 是否破 32 小時歸零**＋ `enp43s0` scope 是否仍空（第 11 次複驗）。
+6. ⭐ **本 job 19:02 槽是否留紀錄**（summary ≈1,800+ 字元＝完整；≈420＝又降級）。
+7. ⭐ **`lane wait exceeded`／`All models failed`／`[context-overflow-diag]` 是否仍維持 0**（今日零星期）。
+8. ⭐ **scratch 是否成功寫入並可被下輪讀回**（`openclaw cron scratch 02eb0989-…`）。
+
+### 40) 對外投遞記錄（第 32 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 紀錄檔：`memory/keepalive-picturecat-2026-11-29.md`（本檔，第 32 輪，第 32–40 節）＋ `memory/2026-11-29.md`（當日摘要）＋ `MEMORY.md`（新增第 32 輪一節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 第 32 輪對外投遞：Discord 團隊頻道 `1482363974119854234`（rowlet 帳號）→ **messageId `1576510358800044043`、deliveryStatus `sent`**（第 32 輪唯一外部寫入；因 delivery.mode=none，最終回覆只進 run log）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪狀態寫入：`openclaw cron scratch 02eb0989-891b-43fe-8a6e-dbcb059a4124`（3,128 bytes，已讀回驗證）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+## 第 33 輪巡檢（2026-11-29 19:02 槽）— ⭐⭐ 昨日 16–18h 主窗「連流量帶 429 一起消失」＋ ⭐ 全 fleet context 壓力排序（免 transcript 的新預警指標）
+
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 41) 本輪量測（3h 窗＝11-29 16:03–19:03；24h 窗＝11-28 19:03–11-29 19:03）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Picturecat lane：PASS**：`sessions_send` → `agent:picturecat:main` → runId **`7069c6d8-3db0-49a0-94cc-1652bce41772`**、status=ok →「KA_PROBE_1003 = 1 — 無進行中任務，無最近錯誤。」<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Discord 3h 窗零症狀**：startup-not-ready 0／code=1006 0／READY timeout 0／channel exit 0／disconnected 0／health-monitor 0／host timing gap 0／EAI_AGAIN 0／lane wait exceeded 0／`All models failed` 0／`[context-overflow-diag]` 0／113 commands exceed 0／delegated 駁回 0；code=1005 12（良性）；competing work 9（fleet 雜訊）；lane task error 4 ＋ superseded 2（＝**本 job ping 造成的 picturecat lane 成對**，見第 46 節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **Fleet 54／enabled 46／disabled 8 → ok 37／error 3／skipped 5／none 1**（**與上輪完全相同**）→ 紅單 **3 支不變、零新紅單 3h00m**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **紅單（enabled 且 ce>0，3 支全同）**：`88810bfe` BBC News Morning Discussion ce=4（last=error 11-29 07:00，err=「⚠️ ✉️ Message failed」＝ delegated 駁回，**next 11-30 07:00 → 明天是第 3 天連續爆**）／`45ccf4e9` 晨間情報 pipeline ce=1（last=error 11-29 08:00，err=Context overflow，**next 11-30 08:00 → 明天是同一原因第 2 天連續爆**）／`6ddc8b4c` PTCGP Meta 三日彙整 ce=1（**stale**：11-27 DNS 後沒再跑，next 11-30 10:16）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **配額牆：24h 窗 `status=429` 共 15 筆**（11-28 21:01:14／21:03:45；11-29 00:02:39／00:02:51／03:02:17／05:01:29／05:31:11／06:03:20／07:02:31／07:02:38／08:01:44／08:32:24／09:04:22／12:03:19／**18:02:35**）。3h 窗只有最後那 1 筆（elapsedMs=125,014）→ 配額牆只剩邊緣餘溫。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐⭐ **昨日 16–18h 主窗：今天不只是零 429，是「連流量都沒來」**（見第 44 節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🔴 **dreaming 凍結第 5 夜＋明天第 6 夜**：host timing gap **6 筆**（04:27:56／04:33:01／04:39:18／04:44:53／04:48:58／04:53:02，凍結 139–267 秒）＋ code=1006 75（74 筆在 04:xx）＋ channel exit 9／disconnected 8／health-monitor 8 ＋ `113 commands exceed` 24 筆（**全部 04:xx**）→ 同一簽章。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🔴 **selfheal 第 12 天結構性失明**：stamp `memory/discord-selfheal-last-restart.ts` 仍是 **1795727580（11-27 05:13，mtime 未動）**；`d4cd45bc discord-selfheal-after-dreaming` expr 仍是 **`13,43 0-3,5-23 * * *`（04:xx 無槽）**、last=ok、ce=0、next=19:13 → 04:27–04:53 的凍結窗現場沒有任何守門，且守門只認 startup-not-ready。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **DNS：連 35 小時零 EAI_AGAIN**（24h 窗 0），但 `resolvectl status enp43s0` 仍是 **`Current Scopes: none`（第 11 次複驗）**、`resolvectl dns enp43s0` 空 → 架構根因未除；`getent hosts api.minimax.io` 仍落 **IPv6（2600:1417:e800::17d9:b6b／:b62，Akamai）**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Gateway／Channels／系統**：pid **1069355** 自 11-27 05:13:52 起 **NRestarts=0、連 61h49m**；`openclaw channels status` → **8/8 enabled channel running+connected**（greninja disabled 為設計如此）；uptime 49d49m、load 0.77/0.54/0.48、/ 使用 61%（175G 可用）、RAM 9/31GB、swap 0。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **Gateway reconnect 129 筆/24h（≈3.3/h）**＝與上輪同一基線（04:xx 單時 44 筆為凍結窗放大）→ **不是新異常**，僅記錄。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **inbound 口徑**（`[discord] embedded run agent end`）：3h 窗 **1**、24h 窗 **18**（上輪同口徑 24h=66，但其中 48 筆集中在 11-28 16–18h）→ 見第 44 節。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **本 job payload 仍是空殼（第 18 輪）**：`msg_len=15`（`keep-alive test`）、`agentId=null`、`timeoutSeconds=null`、delivery.mode=none → **KA 路由空殼第 18 輪**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 42) ⭐ 全 fleet context 壓力排序（**新指標：一條 CLI 取代翻 transcript**）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 來源：`openclaw sessions --json --all-agents --limit 2000` → 每個 session 的 `inputTokens`（= 距 1,000,001 compaction 門檻的進度），**不需要 grep log、不需要讀 jsonl**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 全 fleet 734 個 session 中，**inputTokens > 500k 只有 4 個、> 800k 只有 3 個** → 壓力收斂在可控範圍，但前三名離門檻不到 20%：<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  1. `agent:roaringmoon:roaringmoon-morning-pipeline` **input=981,789（98.2%）**、status=**failed**、updated 11-29 08:02（11h 未動）、messages=1122、payload=3,837,917 bytes → **距門檻只剩 18k，11-30 08:00 那次幾乎必然再爆**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  2. `agent:gengar:main` **input=944,165（94.4%）**、updated **11-27 22:14（已停滯，因 gengar KA 停用）** → 一旦 gengar KA 重啟或 main 被喚醒即爆。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  3. `agent:charizard:main` **input=803,761（80.4%）**、updated **19:02（活躍）** → **本輪修正第 32 輪「charizard 已飽和卡住」的說法**：它不是卡住不長大，而是距 compaction 門檻只剩 196k。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  4. `agent:celesteela:main` 532,091（53.2%）、updated 11-29 03:12。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐ **建議把這條加進 watchdog**（唯讀觀察器，無需 Linder 點頭即可實作）：`openclaw sessions --json --all-agents | jq 'select(.inputTokens>800000)'` → 能在紅單出現**之前**抓到這 3 個 session。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 43) ⭐⭐ 「compactionAttempts=0」要更正：**compaction 有跑，而且兩次都失敗**（第 32 輪讀到的是嘗試前的快照）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 今日 08:01:59 `[context-overflow-diag]`（sessionKey=roaringmoon-morning-pipeline、messages=1122、payload 3.84MB）→ `context overflow detected (attempt 1/3); attempting auto-compaction` →<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **08:05:00** `[compaction-diag] end … provider=minimax-portal/MiniMax-M3 attempt=1/3 outcome=**failed** reason=**timeout** durationMs=180,936`（3 分鐘逾時）→<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **08:26:24** `[compaction-diag] end … provider=**minimax/MiniMax-M2.7**（fallback） attempt=1/3 outcome=**failed** reason=**guard_blocked** durationMs=**1,283,982**（21.4 分鐘！）→<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **08:26:24** `[context-overflow-recovery] exhausted provider overflow recovery … livenessState=**blocked** suggestedAction=**reset_or_new** kind=context_overflow`。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 結論：**這條 session 的自動復原路徑已被證實不可用**（主供應商逾時、fallback 被 guard 擋、耗掉約 24 分鐘才宣告 blocked）→ 繼續等 compaction 只會再燒 24 分鐘；**可行修法只剩 session reset 或 `sessionTarget=isolated`**（需 Linder 點頭）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 附帶：**fallback 是 `minimax/MiniMax-M2.7`，仍是同廠（minimax）** → 再次確認「跨廠 fallback 仍 0」，429 或 overflow 一來主備同死。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 44) ⭐⭐ 昨日 16–18h 主窗的答案：**主窗本身沒來，不是流量沒事**<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 第 32 輪留的問題：「昨日 16–18h 主窗今日 16h 過半仍是 0 → 19:02 槽要確認**整個 16–18h 是否真的零 429**」。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 答案（更強的版本）：**今日 16:00–18:00 不只零 429，連 Discord 流入的 agent run 都是 0 筆**（`embedded run agent end`：11-28 16:00–17:59 = 15+33 = **48 筆**；11-29 16:00–17:59 = **0 筆**，唯一一筆在 18:02 之後）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 意義：**主窗是「流量層級」而非「系統故障」**——週日同時段根本沒有進來的訊息，429 自然也沒有。→ **昨日 16–18h 的 57 筆 429 主窗，歸因應該寫成「週日晝夜流量曲線」而不是「供應商配額事件」**；下次同槽再出現時，要先看 inbound 有沒有一起回來，再決定算不算事故。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 45) dreaming 凍結與 `113 commands exceed`：同一簽章的第 6 夜預警<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- `36b493db Memory Dreaming Promotion` expr `25 4 * * *`、lastRun **11-29 04:25:01**、next **11-30 04:25** → 今天 04:27:56 起連 6 筆 host timing gap（139–267 秒）＋ 113 commands exceed 24 筆 ＝ **dreaming 槽觸發的主機凍結 → Discord 重連風暴 → per-skill command 數超限**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 第 32 輪預警「19:02 槽若無 host timing gap 就不該出現 113 commands 簽章」→ **本輪 3h 窗兩者皆 0，預警規則成立**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 明天 04:25＝**第 6 夜**；`d4cd45bc` 04:xx 依然無槽（見第 46 節）→ **明早又會是一次「監控全綠的凍結」**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 46) selfheal 結構性失明第 12 天 ＋ KA ping → 成對 lane task error 第 11 連續輪<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 兩個盲點都還在：① **守門型別**只認 `startup-not-ready`（昨晚凍結窗 startup-not-ready=0）；② **排程空窗** expr 排除 hour 4 → 04:xx 凍結窗現場無人守。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪 KA ping 在 **19:03:13** 當場炸出成對 `lane task error: lane=nested:agent:picturecat:main` ＋ `lane=session:agent:picturecat:main`，兩者都寫 `prepared model runtime plugin generation was superseded for /home/amr/.openclaw/agents/picturecat/agent` → **「KA ping 造成成對 superseded」第 11 連續輪同秒命中，因果近乎坐實**；24h 窗 superseded 25／lane task error 34。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⚠️ **副作用要注意**：探測本身會製造 4 筆 lane error，會污染紅單與告警計數；建議未來探測改用只讀方式（journal 掃描）而非 `sessions_send`。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 47) DNS 架構根因第 11 次複驗＋Gateway 穩定度<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- `enp43s0` `Current Scopes: none`（第 11 次）＋ `resolvectl dns enp43s0` 空 → **DNS 伺服器仍未綁到該 link**，35 小時零 EAI_AGAIN 只是「Akamai IPv6 還在替我們兜底」。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- Gateway pid 1069355、NRestarts=0、連 61h49m、8/8 channels connected → **主控端無事故**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 48) 本 job 自身狀態與建議（修法已有先例，照抄即可）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本 job（`02eb0989`）payload 仍 15 字元、agentId=null、timeoutSeconds=null、delivery=none → **KA 路由空殼第 18 輪**；姊妹 job `880b5c17` 已是 1,188 字六步 checklist（含 scratch 寫入、工具紀律、輸出章節命名），**修法已獲你點頭並實作，可直接照抄**：<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  `openclaw cron edit 02eb0989-891b-43fe-8a6e-dbcb059a4124 --message "<五步巡檢＋檔名 memory/keepalive-picturecat-YYYY-MM-DD.md＋先寫檔再回覆＋寫 scratch>" --timeout 1800`（順便把 agentId 設成 picturecat）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪（19:02 槽）payload 仍是空殼 → 深度由 agent 自決；本輪依第 32 輪留下的清單自發執行，**完整留檔**（第 41–50 節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 邊界（本輪刻意沒動）：未動 cron 定義／selfheal expr／config／憑證／DNS／任何 session reset／17 支 invalid skill／command 數量；未重啟 gateway；未 force-run 任何 job；未重新啟用 gengar KA；未改任何檔案內容（僅追加本輪紀錄檔）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 49) 下一輪（11-30 01:02）請確認<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+1. ⭐⭐ **11-30 07:00 `88810bfe` 是否第 3 天連續爆**（delegated 駁回型別是否換新）＋ **08:00 `45ccf4e9` 是否第 2 天連續爆**（`[context-overflow-diag]` 是否再現、messages 是否仍 1122）。
+2. ⭐⭐ **`agent:roaringmoon:roaringmoon-morning-pipeline` inputTokens 是否從 981,789 續爆**（若 session 未 reset → 明天 08:00 幾乎必然 `livenessState=blocked`）。
+3. ⭐ **`agent:gengar:main` input=944,165（94.4%）停滯中**——本輪仍不要喚醒它；一旦有人動 gengar KA 就要先 reset。
+4. ⭐ **是否出現新的 compaction 失敗 reason**（今天兩次：timeout／guard_blocked）＋ `agent:charizard:main` 是否逼近 1M。
+5. ⭐ **明日 04:25 dreaming 第 6 夜**：是否再現 host timing gap ＋ `113 commands exceed`（若再現＝簽章穩定成立，selfheal 仍抓不到）。
+6. ⭐ **16–18h 主窗流量是否回來**（今日 0 筆 inbound；流量回來才會有 429 → 兩者要綁著看）。
+7. ⭐ **DNS 是否破 35 小時歸零**＋ `enp43s0` scope 是否仍空（第 12 次複驗）。
+8. ⭐ **本 job 01:02 槽是否留紀錄**（summary ≈1,800+ 字元＝完整；≈420＝又降級）＋ scratch 是否可被下輪讀回。
+
+### 50) 對外投遞記錄（第 33 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 紀錄檔：`memory/keepalive-picturecat-2026-11-29.md`（本檔，第 33 輪，第 41–50 節）＋ `memory/2026-11-29.md`（當日摘要）＋ `MEMORY.md`（新增第 33 輪一節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 第 33 輪對外投遞：Discord 團隊頻道 `1482363974119854234`（rowlet 帳號）→ **messageId `1576555311521734688`、deliveryStatus `sent`**（第 33 輪唯一外部寫入；因 delivery.mode=none，最終回覆只進 run log）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪狀態寫入：`openclaw cron scratch 02eb0989-891b-43fe-8a6e-dbcb059a4124`（3,239 bytes，已讀回驗證）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+## 第 34 輪巡檢（2026-11-29 22:02 槽）— 🔴⭐ **新口徑：「槽內連死兩次才被洗綠」── fleet 層看不到的失敗** ＋ 🟢 lane PASS、🟢 3h 窗 Discord 症狀全 0、🟢 紅單 3 支不變、🟡 **20:32/21:02 兩筆 429 打死 `09c7940b`（合計 56.6 分鐘）**
+
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 51) 本輪量測（3h 窗＝11-29 19:03–22:03；24h 窗＝11-28 22:03–11-29 22:03）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Picturecat lane：PASS**：`sessions_send` → `agent:picturecat:main` → runId **`7be87724-3645-49ee-8af7-42e7a80631ea`**、status=ok →「pong — 無進行中任務、無最近錯誤，Discord inbound/outbound 正常。」<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本 job（`02eb0989`）：enabled、`every 10800000ms`（3h）、anchor=`1780452122531`、sessionTarget=isolated、**agentId=null**、delivery.mode=**none**、payload=`agentTurn`「keep-alive test」（**msg_len=15**）＋model `minimax-portal/MiniMax-M3` ＋fallbacks `['minimax/MiniMax-M3','minimax-portal/MiniMax-M2.7']`、**timeoutSeconds=null**、ce=**0**、上一輪 19:02 **ok／dur=371,506ms**（summary ≈1,800+ 字元＝完整紀錄）、本槽 runningAtMs=1795960929483。→ **payload 空殼第 19 輪**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Discord 3h 窗症狀全 0**：startup-not-ready 0／READY timeout 0／channel exit 0／disconnected 0／health-monitor 0／host timing gap 0／EAI_AGAIN 0／lane wait exceeded 0／All models failed 0／context-overflow-diag 0／113 commands 0／delegated 0／`job execution timed out` 0／agent-runner 0／event-loop starvation 0；code=1006 **1**（20h）、code=1005 9（良性）、reconnect 9。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Fleet 54／enabled 46／disabled 8 → ok 37／error 3／skipped 5／none 1** → **與第 33 輪完全相同** → 紅單 **3 支不變、零新紅單 3h00m**（連續第 2 輪同數）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **配額牆 24h `status=429` 共 15 筆**（與上輪同數 → **新增 2 筆：20:32:35（elapsed 99,395ms）、21:02:07（elapsed 70,491ms）**）。逐時：00h×2／03h／05h×2／06h／07h×2／08h×2／09h／12h／18h／**20h**／**21h** → 仍集中在整點槽（併發尖峰型），且 **elapsed 從 128s 一路降到 70s**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ 口徑更正沿用第 29 輪：24h 內字串 `rate limit` 共 42 筆 → **`overloaded` 15＋`API rate limit reached` 5＋`Discord startup rate limits` 22（啟動退避，良性）**；真正的 provider 429 ＝ `status=429` 15 筆。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **DNS：連 38 小時零 EAI_AGAIN**（24h 窗 0），但 `resolvectl status enp43s0` 仍是 **`Current Scopes: none`（第 12 次複驗）**、`resolvectl dns enp43s0` 空 → **架構根因未除**；`getent hosts api.minimax.io` 仍落 **IPv6（2600:1417:e800::17d9:b62／:b6b，Akamai）**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟢 **Gateway／Channels／系統**：pid **1069355** 自 11-27 05:13:52 起 **NRestarts=0、連 64h51m**；`openclaw channels status` → **8/8 enabled channel running+connected**（greninja disabled/stopped ＝設計如此）；inbound 真流量：celesteela **just now**／gengar **just now**（in+out）／mrmime 56m／rowlet 3h／charizard 12h／roaringmoon 14h。uptime 49d3:51、load 0.67/0.56/0.46、mem 9/31GB（available 20G）、disk 61%（270G/468G，剩 175G）、swap 0。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🟡 **噪音**：`Skipping invalid skill` 3h=**238**／24h=**3,400**（17 支 skill 缺 description，第 19 輪未修；每小時約 142 筆）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 52) 🔴⭐ **本輪最有價值的發現：cron receipt 層看得見的「槽內連死兩次」，在 fleet 層被洗成綠燈**<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 受害者：`09c7940b PTCGP Meta Analysis (每日記錄)`（enabled、payload msg_len=776、timeout=900、schedule `every 259200000ms`）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 同一槽的三筆 receipt：<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+| 時間 | status | dur | summary |
+|---|---|---|---|
+| 11-29 20:32:36 | **error** | **1,655,727ms（27.6 分）** | ⚠️ API rate limit reached. Please try again later. |
+| 11-29 21:02:07 | **error** | **1,740,392ms（29.0 分）** | ⚠️ API rate limit reached. Please try again later. |
+| 11-29 21:04:14 | ok | 57,449ms | 已完成 2026-11-29 Meta 分析…（第 3 次觸發成功）|
+
+- ⭐ **最終 state：`lastRunStatus=ok`、`consecutiveErrors=0` → fleet 紅單完全看不到這兩次死亡**；但實際損失＝**同一個槽連死兩次、合計 56.6 分鐘**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐ **口徑更正（新的量測規則）**：**只看 `state.consecutiveErrors`／`lastRunStatus` 會漏掉「槽內多次失敗」**——同一槽可能有多筆 error entries，最後一次成功會把 ce 洗回 0。→ 巡檢必須讀 **`openclaw cron runs --id <完整UUID>` 的 entries 陣列**，不能只看 fleet 桶。這是第 28 輪「ce=0 洗掉整輪死亡（600s timeout）」的第 2 例，但這次更隱蔽：**不是死一次，是死兩次才被洗綠**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 佐證（journal）：20:32:35 與 21:02:07 各一筆 `[provider-transport-fetch] [model-fetch] … status=429 elapsedMs=99,395／70,491` ＋ `embedded run agent end … isError=true error=⚠️ API rate limit reached`。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⚠️ **注意**：`09c7940b` 在第 24 輪（11-28）時是「每日模型排行/PTCGP Meta Analysis」紅單家族的一員（DNS 舊帳），但今日 20:32/21:02 這兩筆是**全新的 429 型別** → 同一支 job 換了故障型別。
+
+### 53) 🔴 dreaming 第 5 夜凍結簽章完整重現（第 6 夜＝明天 04:25）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 24h 窗逐項：**host timing gap 6 筆（04h）**、**113 commands exceed 24 筆（04h）**、READY timeout 37 筆（04h）、code=1006 **74 筆（04h）**、channel exit 9、disconnected 8、health-monitor 8 → **與第 32／33 輪同一簽章**（dreaming 槽觸發的主機凍結 → Discord 重連風暴 → per-skill command 數超限）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- `36b493db Memory Dreaming Promotion`：last **11-29 04:54:58 ok／dur=1,796,646ms（29.9 分）／summary=`NO_REPLY`**、next **11-30 04:25** → **NO_REPLY 連續第 3 天**（11-27／11-28／11-29）→ dreaming 的實際產出仍是空，值得查一次它寫到哪。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🔴 **selfheal 結構性失明第 13 天**：stamp `memory/discord-selfheal-last-restart.ts` 仍是 **1795727580（11-27 05:13，mtime 未動）**；`d4cd45bc` expr 仍是 **`13,43 0-3,5-23 * * *` → 04:xx 無槽**、last 21:43 ok、ce=0、next 22:13；且守門**只認 `startup-not-ready`**（本窗與昨夜凍結窗的 startup-not-ready 都是 0）。→ **明天 04:25 第 6 夜會再發生一次「監控全綠的凍結」**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 54) ⭐ fleet context 壓力排序（免 transcript 新指標，第 2 輪使用）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 全 fleet **736 個 session**；>800k 只有 3 個：<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  1. `agent:roaringmoon:roaringmoon-morning-pipeline` **981,789（98.2%）**、status=**failed**、updated 11-29 08:02 → **已停滯 14h**；距 1,000,001 門檻只差 **18k** → **明天 08:00 那次幾乎必然再爆**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  2. `agent:gengar:main` **944,165（94.4%）**、status=**failed**、updated **11-27 22:13**（停滯，因 gengar KA 停用）→ **本輪仍不喚醒**；一旦有人重啟 gengar KA 就會爆。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  3. `agent:charizard:main` **803,121（80.3%）**、status=done、updated 11-29 21:55 → 較上輪 803,761 **微降 640** → **修正上上輪推論**：「逼近 1M 就會爆」不成立，charizard 是**不長大**（或剛跑過 compaction）→ **暫不列爆點**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+  4. `agent:celesteela:main` 532,091（53.2%，updated 11-29 03:10）持平；5. `agent:celesteela:cron:09c7940b-…:run:0677c295-…` **420,164（42.0%）**、status=running、updated 20:05 → 即 §52 那個 429 槽的 run session。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 55) 🔴 紅單真相（**逐筆讀 receipt，別只看 ce**）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+| job | id | ce | 最後一次 | receipt | 明天 |
+|---|---|---|---|---|---|
+| BBC News Morning Discussion | 88810bfe | 4 | 11-29 07:03:34 **error** dur=213,734ms | 「⚠️ ✉️ Message failed」＝ delegated 駁回 | **11-30 07:00 第 3 天紅**（但型別未知）|
+| 晨間情報 pipeline (Roaringmoon) | 45ccf4e9 | 1 | 11-29 08:26:24 **error** dur=1,583,534ms | 「Context overflow: prompt too large…」 | **11-30 08:00 同型第 2 天**（session inputTokens 未降 → 大概率再走一次 24 分鐘 blocked 流程）|
+| PTCGP Meta 三日彙整 | 6ddc8b4c | 1 | 11-27 11:19 error（**stale**）| DNS 舊帳 | next 11-30 10:16 |
+- ⭐ **兩筆紅單的「連續天數」要重新算**：`88810bfe` 前一天（11-28）也是紅，但根因是 **DNS**、不是 delegated 駁回 → **連續 2 天紅、型別不同**；`45ccf4e9` 11-28 是 **ok**（完整跑完）→ **context_overflow 是第 1 天，明天才是第 2 天**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 🔴 **disabled 端仍缺一支齒輪**：`9d8b6001 Gengar Keep-Alive` ce=10（11-28 07:02 後停用）＋ `a94330a9 tmp-openai-probe` ce=2 → 三支 KA 只跑 2 支。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ✅ **齒輪回補確認**：`ca222989 OpenClaw 系統維護` enabled=true、last 11-29 21:04 ok、next 22:04 → 運作正常；`29c2d630 Gengar watchdog` 20:04 ok、next 22:04；`89e2cfe7 clean-code` 09:45 ok。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 56) 🟡 KA 探測副作用：**成對 superseded 第 12 連續輪**<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **22:03:52 同秒**炸出兩筆：`lane task error: lane=nested:agent:picturecat:main durationMs=5` ＋ `lane=session:agent:picturecat:main durationMs=6`，訊息同為「prepared model runtime plugin generation was superseded for /home/amr/.openclaw/agents/picturecat/agent」→ **第 12 連續輪同秒命中，因果近乎坐實**（24h superseded 16＝8 槽×2、lane task error 28）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本槽合計製造 6 筆 lane/agent 錯誤（4 筆 superseded + 2 筆 429 死亡）→ 紅單與告警計數持續被探測本身污染。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⚠️ **建議仍未被採納**（第 33 輪已提出）：**lane 探測改用只讀 journal 掃描**，或改 ping 一個不共用 plugin generation 的 agent。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 57) 邊界（本輪刻意沒動）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **零改動**：未動任何 cron 定義（排程／payload／model／fallback／timeout／agentId／enabled）、未改 `scripts/discord-selfheal.sh` 守門、未改 `d4cd45bc` 的 expr、未改 config/provider/model/channel、未碰憑證、未改 DNS/網路設定、未重啟 gateway、未 force-run 任何 job、未重新啟用 gengar KA、未 reset 任何 session、未動 17 支 invalid skill、未改任何既有檔案內容（僅追加本輪紀錄）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 探測全唯讀：`sessions_send`（picturecat）、`openclaw channels status`、`openclaw cron list --all --json`、`openclaw cron runs --id`（本 job／09c7940b／36b493db／88810bfe／45ccf4e9）、`openclaw sessions --json --all-agents`、`journalctl --user`（24h 全量 8,320 行、逐時簽章計數）、`systemctl --user show`、`resolvectl status`＋`getent hosts`×2。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- **對外寫入**：因 delivery.mode=none（最終回覆只進 run log），沿用歷輪做法把巡檢摘要貼到 Discord 團隊頻道（rowlet 帳號）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 58) 給 Linder 的待決事項（第 34 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+1. **【最高・延續・第 19 輪】本 job payload 仍是 15 字元空殼**（agentId=null／timeout=null／delivery=none）→ 修法照抄姊妹 job `880b5c17`（960 字 checklist＋timeout 1800）：`openclaw cron edit 02eb0989-891b-43fe-8a6e-dbcb059a4124 --message "<五步巡檢＋檔名 memory/keepalive-picturecat-YYYY-MM-DD.md＋先寫檔再回覆＋寫 scratch>" --timeout 1800`（順便 agentId=picturecat）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+2. **【最高・延續】selfheal 兩個盲點同時存在**：① expr `13,43 0-3,5-23 * * *` 排除 hour 4 → 04:xx 凍結窗現場無守門；② 守門只認 `startup-not-ready`，而凍結窗簽章是 `disconnected`／host timing gap → **明天 04:25 第 6 夜會再是一次「監控全綠的凍結」**。⚠️ 放寬自動重啟條件屬邊界外動作，**我不在無人值守時自行放寬** → 等你點頭。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+3. **【最高・延續】`45ccf4e9` 明天 08:00 幾乎必然再爆 context overflow**（session inputTokens 981,789 未下降、compaction 路徑已證實不可用：timeout＋guard_blocked）→ 建議 **session reset 或改 `sessionTarget=isolated`**（需點頭）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+4. **【高・新】`88810bfe` 明天 07:00 第 3 天紅**（11-28＝DNS、11-29＝delegated 駁回）→ 建議先把 timeout 由 600s 拉高或改 isolated sessionTarget，否則每天固定炸一次。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+5. **【高・新】watchdog 要加「槽內多次失敗」偵測**（§52）：只看 ce 會把「死兩次才被洗綠」判成綠燈 → 在 `29c2d630` 加一條唯讀規則：`openclaw cron runs --id <id>` 近 24h 內有 error entries 即標記，即使 `lastRunStatus=ok`。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+6. **【高・延續】跨廠 fallback 仍為 0**（fallback 兩支都是 minimax 同廠；`openai/*` Auth=no）→ 需要第二廠可用餘額（**我不碰憑證**）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+7. **【高・延續】DNS 架構根因第 12 次複驗**（`enp43s0` 無 DNS scope，靠 Akamai IPv6 兜底）→ 建議給有線也配 DNS 或設全域 DNS。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+8. **【中・延續】gengar KA 仍停用（ce=10）**，且 `agent:gengar:main` 944k 停滯中 → **要重啟 gengar KA 得先 reset，否則一醒就爆**。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+9. **【中・延續】KA anchor 疊窗**：picturecat …531 ↔ celesteela …603（**Δ 72ms**，自第 25 輪起固定不變）→ 建議拉開 ≥15 分鐘。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+10. **【低・延續】17 支 skill 缺 description** → 24h 3,400 筆載入噪音； dreaming **NO_REPLY 連 3 天**（11-27/28/29）→ 值得查它到底寫到哪。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+### 59) 下一輪（11-30 01:02）請確認<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+1. ⭐ **11-30 07:00 `88810bfe` 是否第 3 天紅、型別是否換**（delegated？DNS？timeout？）＋ **11-30 08:00 `45ccf4e9` 是否同型第 2 天**、新 compaction 失敗 reason。
+2. ⭐ **`09c7940b` 的槽內 429 死亡是否再現**（看 `cron runs` entries，不看 ce）＋ 20:32/21:02 這兩筆要不要回頭去查 429 的 elapsed 為何從 128s 降到 70s。
+3. ⭐ **roaringmoon-morning-pipeline inputTokens 是否續爆**（981,789 → 是否 reset）；**charizard 803k 是否真降**（本輪 −640）。
+4. ⭐ **11-30 04:25 dreaming 第 6 夜**：host timing gap ＋ 113 commands 是否再現（若再現＝簽章穩定）；selfheal 04:xx 仍無槽。
+5. ⭐ **DNS 是否破 38 小時歸零** ＋ `enp43s0` scope 第 13 次複驗。
+6. ⭐ **16–18h 流量是否回來**（回來才會有 429，兩者綁著看）。
+7. ⭐ **本 job 01:02 槽是否留紀錄**（summary ≈1,800+ 字元＝完整）＋ scratch 是否可讀回。
+8. ⭐ **`gengar:main` 是否仍 944k 停滯**（不要喚醒）。
+
+### 60) 對外投遞記錄（第 34 輪）<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 紀錄檔：`memory/keepalive-picturecat-2026-11-29.md`（本檔，第 34 輪，第 51–60 節）＋ `memory/2026-11-29.md`（當日摘要）＋ `MEMORY.md`（新增第 34 輪一節）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- 本輪狀態寫入：`openclaw cron scratch 02eb0989-891b-43fe-8a6e-dbcb059a4124`（第 34 輪）。
+- 第 34 輪對外投遞：Discord 團隊頻道 `1482363974119854234`（rowlet 帳號）→ **messageId `1576601928136134657`、deliveryStatus `sent`**（第 34 輪唯一外部寫入；因 delivery.mode=none，最終回覆只進 run log）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
