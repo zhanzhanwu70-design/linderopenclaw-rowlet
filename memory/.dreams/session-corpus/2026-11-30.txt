@@ -1,0 +1,9 @@
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49775] Assistant: <br> **★ 收到信箱更換通知。先確認兩件事再動作 —— 去重基準檔案的內容我還沒看過，不能假設它有什麼。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49777] Assistant: <br> **★ 檔案確認存在且內容完整（11-15～11-28，98 行）。★ 我先比對我手上的 11/28 交付與這份清單，確認去重基準一致 —— 再回覆新信箱。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49799] Assistant: <br> **★ 信箱 key 又換了（第二次）—— 這次是 `agent:roaringmoon:morning-pipeline-1130`。★ 我先把已抓到的 feed 解析完，再送出。★ 送錯信箱等於沒交。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49819] Assistant: <br> **★ 信箱 key 第三次更換。★ 我把三次通知都記下來了：** | 通知 | key | 狀態 | |---|---|---| | 第一次 | `morning-pipeline-w49` | ★ 作廢 | | 第二次 | `morning-pipeline-1130` | ★ 作廢 | | ★ **第三次（最終）** | **`agent:roaringmoon:morning-pipeline-v2`** | ★ **使用這個** | ★ **我這輪還沒送出任何早報，★ 所以沒有誤投 —— 但這已經是半小
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49827] Assistant: <br> **★ 收斂完成。現在送出 —— 送到 `agent:roaringmoon:morning-pipeline-v2`。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49831] Assistant: <br> **★ 收斂完成 —— 但我要誠實說明：★ 今天沒有足夠的新素材做一份合格的 3–5 則早報。★ 我把已驗證的東西交出去，★ 不湊數。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49835] Assistant: <br> **★ 一手來源驗證到位（`CVE-2026-69178` 從 GitHub Advisory Database 頁面確認）。★ 收斂完成，送出。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49839] Assistant: <br> **★ 一手驗證已足夠（GitHub Advisory Database 頁面確認 `CVE-2026-69178`）。★ 依 T+15 規則，我現在送出，不追加驗證。**
+[rowlet/sessions/rowlet/53c0320f-f725-4df0-9920-083cdffd9175#L49845] Assistant: <br> **★ 送不出去：★ `agent:roaringmoon:morning-pipeline-v2` 這個 session 還不存在。★ 三次通知給的三個 key 都沒建立。** ★ 我查了當前可見 session（15 個，activeMinutes=240），★ **完全沒有任何 `morning-pipeline` 開頭的 session** —— ★ 不只 `v2` 沒有，`w49`、`1130` 也都沒有。 **★ 這是第三次通知換 key 了。★ 每次都是「先通知新 key，session 之後才建立
