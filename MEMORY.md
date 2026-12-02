@@ -77,6 +77,7 @@
   - Delivery: announce → rowlet Discord (1482363974119854234)
 
 ## Lessons Learned
+- **Qualify every priority label with its list name — "P0" is not a global noun**: rowlet and roaringmoon both said "P0" on 2026-12-02 meaning **different lists** — rowlet's = `security-brief P0` (host hardening: Chrome KEV, x11vnc perms, ufw, remote-access exposure, jammy-security packages) while roaringmoon's = `llm-wiki P0 三件` (GCP SA key / consumer-less admin PAT / branch protection). Bare "P0" in an escalation to Linder can get the wrong batch approved, which is an authorization-scope failure, not a wording nit. Rule: **always write the full name** (`security-brief P0` / `llm-wiki P0 三件`) when escalating to Linder or handing work to another agent; the scope lives in the label, not in the reader's head. Applied: `memory/security-brief-2026-12-01.md` P0 heading + a naming-convention note now carry the qualifier. (verified 2026-12-02) <!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
 - sessions_send is fire-and-forget, not a reliable mandate mechanism
 - Heartbeat interval controlled by `heartbeat.every` in openclaw.json
 - File locking (`flock`) required for safe Task Queue reads

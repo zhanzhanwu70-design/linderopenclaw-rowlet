@@ -198,12 +198,12 @@ OPENAI_API_KEY_DIR = /home/amr/.openclaw/secrets/openai-api-key.txt
 - **Model**: MiniMax-M2.7
 - **Key**: stored in `~/.openclaw/secrets/minimax-api-key.txt`
 - **Usage**: Graphify semantic extraction on `raw/code/` directories
-- **Command**:
-  ```bash
-  OPENAI_API_KEY=$(cat ~/.openclaw/secrets/minimax-api-key.txt) \
-    OPENAI_BASE_URL="https://api.minimax.io/v1" \
-    /home/amr/.local/bin/graphify extract <dir> --backend openai --model "MiniMax-M2.7"
-  ```
+- **Command**: ❌ **REMOVED — this CLI path is broken and there is no working replacement.**
+  `/home/amr/.local/bin/graphify` does not exist (`which graphify` -> empty; `pip show graphifyy` -> not found),
+  so `graphify extract <dir>` cannot run. Semantic extraction via this CLI is currently **unavailable**.
+  For the working graph-layer query + page-insertion commands see the **LLM Wiki (大書庫)** section below.
+  (Original broken command, for reference only:
+  `OPENAI_API_KEY=$(cat ~/.openclaw/secrets/minimax-api-key.txt) OPENAI_BASE_URL="https://api.minimax.io/v1" /home/amr/.local/bin/graphify extract <dir> --backend openai --model "MiniMax-M2.7"`)
 
 ## LLM Wiki (大書庫)
 
@@ -213,12 +213,44 @@ OPENAI_API_KEY_DIR = /home/amr/.openclaw/secrets/openai-api-key.txt
   - `graph.json` — full graph for queries
 - **Wiki (secondary)**: `/home/amr/llm-wiki/wiki/`
 - **Raw (last resort)**: `/home/amr/llm-wiki/raw/`
-- **Query command** (preferred over reading wiki/):
+- **Query** (preferred over reading wiki/): there is **no working `graphify` CLI** on this machine
+  (`which graphify` -> empty; `~/.local/bin/graphify` -> missing; `pip show graphifyy` -> not found).
+  Use the skill source as a library instead. **The `cd` is load-bearing — do not drop it.**
+
   ```bash
-  /graphify query "<question>"
-  # or
-  cd /home/amr/llm-wiki && graphify query "<question>" --budget 800
+  cd /home/amr/.openclaw/skills/graphify && python3 -c "
+  import sys, json; sys.path.insert(0,'.')
+  from networkx.readwrite import json_graph
+  import graphify.serve as S
+  data = json.load(open('/home/amr/llm-wiki/graphify-out/graph.json'))
+  G = json_graph.node_link_graph(data, edges='edges')   # NOTE: 'edges', not 'links'
+  terms = [t.lower() for t in '<question>'.split() if len(t) > 2]
+  start = [nid for _, nid in S._score_nodes(G, terms)[:3]]
+  nodes, edges = S._bfs(G, start, 3)
+  print(S._subgraph_to_text(G, nodes, edges, 1200))
+  "
   ```
+
+  **Why each piece matters (all four verified 2026-12-02):**
+  - `cd /home/amr/.openclaw/skills/graphify` FIRST -> `sys.path.insert(0,'.')` then exposes the *skill's own*
+    `graphify/` package. That package is the real implementation.
+  - `from networkx.readwrite import json_graph` -> `json_graph` is **networkx's** module
+    (`~/.local/lib/python3.10/site-packages/networkx/readwrite/json_graph/`). There is **no top-level
+    `json_graph` module** on this machine; `import json_graph` fails with ModuleNotFoundError.
+  - **Trap**: from `/home/amr/llm-wiki`, `import graphify` *silently succeeds* as a namespace package
+    (`__file__` is None, `__path__` = `['/home/amr/llm-wiki/graphify']`) -> but `import graphify.serve` then
+    fails. The llm-wiki `graphify/` dir holds only `probes/`; it is **not** the implementation.
+  - `edges='edges'` -> graph.json top-level keys are
+    `directed/multigraph/graph/nodes/hyperedges/built_at_commit/edges`; the `links` key does not exist.
+
+  **Adding wiki pages to the graph layer** (deterministic, stdlib-only, no graphify package needed):
+  ```bash
+  cd /home/amr/llm-wiki && python3 tools/add-wiki-pages-to-graphify.py
+  ```
+  It rewrites `graphify-out/graph.json` in place (rebuilds wiki page nodes + `[[wikilink]]` edges).
+  Related helpers: `tools/query-graphify.ps1`, `tools/build-graphify.ps1`.
+  Back up `graphify-out/graph.json` before running it.
+
 - **Do not** preload `wiki/**/*.md` or scan `raw/` at session start. Trust the precomputed graph.
 
 ## 💓 Heartbeats - Be Proactive!
