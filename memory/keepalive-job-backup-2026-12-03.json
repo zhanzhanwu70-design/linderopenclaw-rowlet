@@ -1,0 +1,84 @@
+{
+  "id": "02eb0989-891b-43fe-8a6e-dbcb059a4124",
+  "name": "Picturecat Keep-Alive",
+  "description": "每3小時喚醒 Picturecat 確認存活",
+  "enabled": true,
+  "createdAtMs": 1773503304289,
+  "sessionKey": "agent:picturecat:discord",
+  "schedule": {
+    "kind": "every",
+    "everyMs": 10800000,
+    "anchorMs": 1780452122531
+  },
+  "sessionTarget": "isolated",
+  "wakeMode": "now",
+  "payload": {
+    "kind": "agentTurn",
+    "message": "keep-alive test",
+    "model": "minimax/MiniMax-M3",
+    "fallbacks": [
+      "minimax/MiniMax-M2.7",
+      "minimax/MiniMax-M2.7-highspeed",
+      "openai/gpt-5.4-mini"
+    ],
+    "toolsAllow": [
+      "exec",
+      "read",
+      "write",
+      "edit",
+      "memory_search",
+      "memory_get",
+      "skills_search",
+      "skills_read",
+      "web_search",
+      "web_fetch",
+      "sessions_spawn",
+      "message"
+    ],
+    "timeoutSeconds": 2400
+  },
+  "delivery": {
+    "mode": "none",
+    "channel": "last"
+  },
+  "scheduledToolPolicy": {
+    "version": 1,
+    "mode": "trusted"
+  },
+  "state": {
+    "lastRunAtMs": 1796279016183,
+    "lastRunStatus": "error",
+    "lastStatus": "error",
+    "lastDurationMs": 2402350,
+    "lastDeliveryStatus": "not-requested",
+    "consecutiveErrors": 3,
+    "consecutiveSkipped": 0,
+    "scheduleErrorCount": 0,
+    "scheduleActivatedAtMs": 1796252326123,
+    "lastFailureNotificationDeliveryStatus": "not-requested",
+    "nextRunAtMs": 1796281718533,
+    "lastError": "cron: job execution timed out (last phase: model-call-started)",
+    "lastDiagnostics": {
+      "summary": "cron: job execution timed out (last phase: model-call-started)",
+      "entries": [
+        {
+          "ts": 1796281418533,
+          "source": "cron-setup",
+          "severity": "error",
+          "message": "cron: job execution timed out (last phase: model-call-started)"
+        }
+      ]
+    },
+    "lastDiagnosticSummary": "cron: job execution timed out (last phase: model-call-started)",
+    "lastErrorReason": "timeout",
+    "runningAtMs": 1796281718552
+  },
+  "updatedAtMs": 1796281418533,
+  "configRevision": "sha256:DeUypZ9adoFOq8GQEygR1KxAe8niGQYSC34DtbDJ5QA",
+  "nextRunAtMs": 1796281718533,
+  "lastRunAtMs": 1796279016183,
+  "lastRunStatus": "error",
+  "lastRunError": "cron: job execution timed out (last phase: model-call-started)",
+  "lastDeliveryStatus": "not-requested",
+  "lastFailureNotificationDeliveryStatus": "not-requested"
+}
