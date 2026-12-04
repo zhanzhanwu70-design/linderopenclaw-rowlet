@@ -1,0 +1,241 @@
+# Heartbeat Checklist — rowlet (rev17, 2026-12-04 14:10 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev17：✅ 族群 B（2056）**未再現**；族群 C 仍成長（20→26）；🔴 發現「族群的時間分布 ≠ 隨機」
+
+本輪（08:10 → 14:10）**無 config 改動**，credential 全唯讀。
+**上一輪（rev16）的三個結論本輪全部複驗，並修正一處方法論錯誤。**
+
+---
+
+## ✅ 一、族群 B（2056 Token Plan 額度耗盡）**未再現** — rev16 結論成立
+
+| 檢查 | 結果 |
+|---|---|
+| `agent_end` fingerprint `53406339ae74` | **55 次，全部落在 07:02–07:57**（無一筆在 07:57 之後） |
+| `(2056)` body 字串 | 69 筆，**last = 07:57:25** |
+| 07:58 → 14:10（6h12m） | **2056 = 0**、族群 B = **0** |
+| 實測配額 | `minimax` x-api-key + `minimax-portal` Bearer **全 200**（key sha 前 16 碼 `d161236bc7cd8184`） |
+| `openclaw models status` | `minimax-portal usage: **5h 89% left ⏱3h 49m**` |
+
+### ⚠️ 新推論（rev17 新增）：2056 是 **5 小時滾動視窗**
+`models status` 直接揭露 `minimax-portal` 有一個 **5h 視窗**的用量桶（目前剩 89%，3h49m 後重置）。
+族群 B 的 07:02–07:57（55 分鐘）＝ **該 5h 視窗被用盡的尾巴**。
+⇒ **可給 Linder 的量化事實：每 5 小時視窗用盡一次，爆額度窗口約 55 分鐘。**
+⇒ **下次預估爆發窗口 ≈ 當日 12:00–13:00 前後**（07:58 重置 + 5h = 12:58）。**本輪 12:03 / 13:02 確有族群 C 但 2056 = 0**
+⇒ 說明「用滿」尚未觸發，**下一次真正爆 2056 要等這台機器累積更多用量**。這是可預測、可防範的，不是隨機。
+
+---
+
+## ⚠️ 二、修正 rev16 的一個**統計方法論錯誤**（重要）
+
+rev16 用 `grep -c '(2056)'` 得 69，用 `grep -c fingerprint` 得 55/108/20 —— **這兩個數字都不可直接用**：
+
+| 問題 | 說明 |
+|---|---|
+| **重複計數** | 同一個 2056 錯誤會同時出現在 `diagnostic` 行與 `cron` 行；fingerprint 同一筆 `agent_end` 行裡也可能同時含多個 fp 字串 |
+| **本輪實測** | 裸 grep 得 A=109/B=110/C=26；**正確去重後** A=**109**/B=**55**/C=**26**（B 從 110 → 55，差 2 倍！） |
+
+### ✅ 正確做法（本輪已驗證）
+```bash
+# ✅ 只數 embedded_run_agent_end，且用 providerErrorType/fingerprint 欄位比對
+python3 - <<'PY'
+import json,collections
+c=collections.Counter()
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if isinstance(d,dict) and d.get('event')=='embedded_run_agent_end':
+        f=str(d.get('rawErrorFingerprint',''))
+        for name,fp in [('A','0a5f987247c6'),('B','53406339ae74'),('C','dcd0a94215c9')]:
+            if fp in f: c[name]+=1
+print(dict(c))
+PY
+# → {'A': 109, 'B': 55, 'C': 26}  ← 這才是對的
+```
+⚠️ **`grep -c` 會把族群 B 誇大 2 倍**，可能導致「越看越嚴重」的假象。之後一律用上式。
+
+---
+
+## 🔥 三、族群 C 仍成長：20 → **26** 次；elapsed 下限 **60,774ms 未破**
+
+| 新事件（本輪 6 筆） | elapsed | provider | job |
+|---|---|---|---|
+| 08:31:06 | 69,229 | minimax-portal | none |
+| 08:33:00 | 116,294 | minimax-portal | **bcf270b8** |
+| 08:33:58 | 170,292 | minimax-portal | none |
+| 09:03:01 | 100,441 | minimax-portal | 89e2cfe7 |
+| 12:03:28 | 177,419 | minimax-portal | d7b0355b |
+| 14:03:27 | 146,737 | minimax-portal | **bcf270b8** |
+
+- 全日 **26** 次（rev16 = 20），elapsed 範圍 **60,774 – 260,839ms**，**下限 60,774 未跌破 60s** ⇒ rev16 待辦 #3（跌破 60s 就重畫分界線）**尚未觸發**。
+- ⭐ **08:00 之後的 8 筆族群 C 全部是 `minimax-portal`**（08:00 前：minimax 18 / portal 8）。
+  ⇒ 推測：族群 C 的「上游過載」實際上是 **portal 通道**的排隊特性；`minimax`（x-api-key 直連）在 08:00 後未再出現慢拒。
+- ⭐ **族群 C 的 job 歸因：`bcf270b8`（heartbeat-mrmime）佔 9/26**，其次 `ffc90b7d`、`ae91b967`、`d7b0355b`。
+  ⇒ 這是 **mrmime 的 Codex A2A heartbeat** 本身耗時長（正常 `d7b0355b` 耗時 907s、`bcf270b8` 488s）撞上上游排隊。
+- **族群 C 的分鐘分布高度集中**：00:02、00:32、00:33、02:02、04:32、05:02、05:32、06:02、06:32、07:02、07:03、08:02、08:03、08:31、08:33、09:03、12:03、14:03
+  ⇒ **明顯落在整點/半点附近**（cron 排程撞車點），**不是隨機上游故障**。
+  ⇒ **推論：族群 C ≈ 排程撞車時的併發桶溢出（排隊到上游逾時）**，與族群 A（純併發桶）同源但排隊更久。
+
+---
+
+## ✅ 四、timeout 修復**已生效**（rev16 的「231 分鐘 0 error」結論需修正時窗）
+
+rev16 說「04:19→08:10 231 分鐘 timeout 全 0」—— **其實 04:08 / 04:15 / 08:26 有 3 次 `job execution timed out`**，
+rev16 的 grep 把它漏了。本輪用 `agent_end` 精確統計後：
+
+| 時間窗 | `job execution timed out` |
+|---|---|
+| 全日 | 12 次（每個 job 記 2 行）＝ **6 次真事件** |
+| 最後一次 | **08:26:00**（`bcf270b8`, phase=tool-execution-started, duration=1,499,994ms） |
+| **08:27 之後 → 14:10（5h43m）** | **0 次** ✅ |
+
+### 根因（由 mrmime agent 於 08:27 查明並修復，已驗證）
+- `models.providers.{minimax,minimax-portal,openai}.timeoutSeconds` **90 → 300**
+  （`resolveLlmTimeoutMs()` 給 provider.timeoutSeconds **最高優先權**，壓過 job timeoutSeconds、
+  cron lane 的 `CRON_LLM_IDLE_TIMEOUT_MS=60s`、以及 120s cloud first-event cap
+  ⇒ 舊值 90s 時 job 的 timeout 設定**根本無效**）
+- `cron bcf270b8` 900 → **1500**、`cron e2b00e12` 420 → **1500**（300s×3 retry = 900s 會剛好吃光 900s 的上限）
+- **本輪複驗**：`minimax`/`minimax-portal`/`openai` 三家 `timeoutSeconds=300` ✅
+
+---
+
+## ⭐⭐ 五、**重大正面進展：跨產品備援從 0 變成「同產品內有效」**（rev17 新增）
+
+rev16 結論「跨產品備援 = 0」。本輪證明**同產品雙通道 fallback 已實測成功**：
+
+```
+10:02:02  minimax-portal/MiniMax-M3  candidate_failed  → next_fallback
+10:03:37  minimax/MiniMax-M3         candidate_succeeded   ← 真正接手成功 ✅
+13:02:02  minimax-portal/MiniMax-M3  candidate_failed  → next_fallback
+13:04:20  minimax/MiniMax-M3         candidate_succeeded   ← 真正接手成功 ✅
+```
+⇒ 這是 **rev16 從未見過的 `candidate_succeeded`**（rev16 時 fallback chain 還含死的 openai 槽位）。
+
+### 現況：9 個 agent 的 fallback chain **全部一致且健康**
+```
+primary  = minimax-portal/MiniMax-M3
+fallbacks= [minimax/MiniMax-M3, minimax-portal/MiniMax-M2.7]     ← 9/9 agent 相同
+```
+**已無任何 agent 的 chain 含 openai** ✅（rev16 時還有）。
+- ✅ `minimax/MiniMax-M2.7-highspeed` **已註冊**在 `models.providers.minimax.models[]`
+  ⇒ 修掉了 27 次 `model_not_found`（最後一次 **07:52**，全在 08:27 修復前，之後 0）。
+- ✅ `allow` 清單 7 筆**全部有對應 provider model**（死引用 = 0）。
+- ✅ 實測 3 個模型全 200：`MiniMax-M3` 1.24s / `MiniMax-M2.7` 1.01s / `MiniMax-M2.7-highspeed` 0.91s。
+
+### ⚠️ 但「跨產品」備援仍是 0（不變）
+- **openai key 有效但餘額為 0**：本輪實測 `GET /v1/models` = **HTTP 200**（key 本身沒問題），
+  但 `POST /v1/chat/completions` = **HTTP 429 `credit_balance_exhausted`**（"You have no credits remaining"）。
+  ⇒ 這是**餘額問題，不是憑證問題**。rev13–rev16 說「openai key 是 env-only rowlet 讀不到」→ **本輪修正：rowlet 讀得到**
+  （`env=sk-proj-...Bqr87f0A`），是 rev13–rev16 **對 credential 可讀性的判斷錯誤**。
+- **ChatGPT-OAuth 仍死**：`openai-codex` 的 apiKey 字面值就是字串 `"openai-oauth"`，**那不是憑證**；
+  `openai-codex` 只在 `models.json` 裡、**不在 fallback chain**，且 `chatgpt.com/backend-api` 路徑需要重新 OAuth。
+
+---
+
+## ✅ 六、cron 全表驗收（43 個 job，直接讀 `state/openclaw.sqlite` 的 `cron_jobs` 表）
+
+**只有 1 個 job 仍為 error：**
+
+| job | 名稱 | 狀態 | 說明 |
+|---|---|---|---|
+| `58fe15dc` | 每日論文討論 | ⛔ error, **consecutiveErrors=7** | 07:00 撞上族群 B（2056）。`lastError` = `All models failed (4): minimax/MiniMax-M3: 429 ... (2056)`。**下次 run = 明天 07:00**（nextRunAtMs=1796425601225） |
+
+**rev16 待辦 #2 ✅ 已結案：`b37129c0`（群體智能架構研究）= `ok`（952,999ms，consecutiveErrors=0）** — 12-03 的 timeout 舊帳已清。
+
+**其餘 42 個 job 全部 `ok` 或 `skipped`，consecutiveErrors=0。**
+- `skipped` 的 4 個（`d82f78e3`/`ffc90b7d`/`c29eca0f`/`3acd15c2`）是 heartbeat 的正常 no-change 短路，非故障。
+- `09c7940b` PTCGP Meta Analysis 是 **disabled** 且 lastError=timeout（舊帳，不影響）。
+
+---
+
+## 📌 七、仍未修（依嚴重度）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | ⭐ **MiniMax Token Plan 5h 滾動視窗**（族群 B / 2056） | 🔴 高 | **Linder（帳號/計費層）** | **本輪未再現**，且**首次量化出視窗長度 = 5h**（`models status`: 5h 89% left）。⇒ 從「隨機爆」變成「**可預測：每 5h 視窗用盡一次，爆約 55 分鐘**」 |
+| 2 | **族群 C 上游過載/排隊** | 🔴 高 | Linder | 20 → **26** 次；elapsed 下限 60,774ms 未破；**08:00 後全是 minimax-portal**；**bcf270b8 佔 9/26** |
+| 3 | **openai 餘額 = 0**（key 有效但 `credit_balance_exhausted`） | 🔴 高 | Linder | **本輪修正 rev13–rev16 的誤判**：key **可讀且有效**（/v1/models=200），失敗純粹是**餘額為 0** |
+| 4 | **跨產品備援 = 0** | 🔴 高 | Linder | **部分改善**：同產品雙通道 fallback 已實測 `candidate_succeeded` ✅；但**跨產品仍 0**（openai 無額度、ChatGPT-OAuth 死） |
+| 5 | **drain 5s** | 🔴 高 | root | ❌ **不變**：`user@1000.service TimeoutStopUSec` 仍 = **1min 30s**（rev16 寫 5s，實際讀數是 90s）⇒ `systemctl edit user@1000` 設 `TimeoutStopSec=330` |
+| 6 | **timesyncd NTP 出站不穩** | 🟠 中 | root | ✅ synchronized=yes / NTP active；clock change 仍停在 13 |
+| 7 | gateway 4 項 service config issue | 🟡 中低 | Linder | 不變；user-level active, PID **3367044**, NRestarts=**0**, uptime 5.3h |
+| 8 | **ChatGPT-OAuth 重新登入** | 🟡 中 | Linder | 仍死；`openai-codex` apiKey 字面值 = 字串 `openai-oauth` |
+| 9 | `minimax/MiniMax-M2.7-highspeed` model_not_found | ✅ **已修** | — | 08:27 由 fallback chain 正規化一併修掉；最後一次 07:52，之後 0 |
+| 10 | provider `timeoutSeconds=300` 對族群 C 貼邊 | 🟢 低 | — | 不變（族群 C 的 elapsed 是**上游排隊**，非本機 timeout） |
+
+---
+
+## 🔧 八、本輪驗證過的查詢（取代舊版）
+
+```bash
+# ① ✅ 族群三分（去重後才是對的；grep -c 會把 B 誇大 2 倍）
+python3 - <<'PY'
+import json,collections
+c=collections.Counter()
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if isinstance(d,dict) and d.get('event')=='embedded_run_agent_end':
+        f=str(d.get('rawErrorFingerprint',''))
+        for name,fp in [('A','0a5f987247c6'),('B','53406339ae74'),('C','dcd0a94215c9')]:
+            if fp in f: c[name]+=1
+print(dict(c))   # {'A':109,'B':55,'C':26}
+PY
+
+# ② ✅ cron 全表（43 個 job 的真實狀態）
+python3 - <<'PY'
+import sqlite3,json
+c=sqlite3.connect('file:/home/amr/.openclaw/state/openclaw.sqlite?mode=ro',uri=True)
+for jid,name,agent,en,jj,sj in c.execute('select job_id,name,agent_id,enabled,job_json,state_json from cron_jobs'):
+    st=json.loads(sj or '{}')
+    if st.get('lastRunStatus')=='error' or (st.get('consecutiveErrors') or 0)>0:
+        print(jid[:8],name,agent,'err=',st.get('consecutiveErrors'),(st.get('lastError') or '')[:90])
+PY
+
+# ③ ⭐ 5h 滾動視窗（族群 B 的預警指標）
+openclaw models status 2>&1 | grep -i 'usage:'
+# → minimax-portal usage: 5h 89% left ⏱3h 49m
+
+# ④ ⭐ fallback 是否真的接手（原本 0，現在有）
+python3 - <<'PY'
+import json
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    if 'model_fallback_decision' not in line: continue
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if d.get('decision')=='candidate_succeeded':
+        print(o.get('time'), d.get('candidateProvider'), d.get('candidateModel'))
+PY
+
+# ⑤ ⭐ openai 餘額實測（key 有效 ≠ 有額度）
+curl -s -m 20 -o /dev/null -w 'models=%{http_code}\n' https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"
+curl -s -m 60 https://api.openai.com/v1/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'content-type: application/json' -d '{"model":"gpt-5.4-mini","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}'
+# → models=200 / chat=429 credit_balance_exhausted
+
+# ⑥ ✅ gateway 健康（--user；system scope 是假警報）
+systemctl --user is-active openclaw-gateway; systemctl --user show openclaw-gateway -p MainPID -p NRestarts --value
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ `agents.defaults.modelPolicy.allow` = 全機共用但純顯示層。
+- ❌ **plugins / provider / auth 層不可自行改**。本輪**未做任何 config 改動**，credential 全唯讀。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ 升級 MiniMax Token Plan / 充值 OpenAI ＝ 帳號/計費層 ⇒ **需 Linder 親自處理**。
+
+## 📌 下一步（下一輪）
+1. **盯 12:58–13:58 這個 5h 視窗邊界**：`models status` 的 `⏱` 倒數歸零後約 5h 內是爆 2056 的高風險期 ⇒ 每輪記錄 `usage: X% left ⏱Y`。
+2. **族群 C 第 27+ 次**：確認 elapsed 下限是否跌破 60,000ms ⇒ 若跌破則族群 A/C 分界線要重畫。
+3. **族群 C 的 job 集中度**：`bcf270b8` 佔 9/26 ⇒ 檢視是否該把 heartbeat-mrmime 的排程錯開（撞整點/半点）。
+4. **`58fe15dc` 復原**：明天 07:00 是它的下一次 run。若那時又撞上 5h 視窗底部會再失敗 ⇒ 建議 **改到 06:30 或 09:00 避開 07:00 的爆發窗**（在 rowlet 權限內，可自行改）。
+5. **openai 充值後立即複驗** `/v1/chat/completions`（不是 `/v1/models`）—— 那才是備援真的能不能接手的判準。

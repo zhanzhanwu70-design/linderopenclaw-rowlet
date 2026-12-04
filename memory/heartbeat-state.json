@@ -4,7 +4,170 @@
     "email": null,
     "calendar": null,
     "weather": null,
-    "transcription_monitor": 1794982823
+    "transcription_monitor": 1794982823,
+    "heartbeat_rowlet": 1796368677,
+    "error_class_window": {
+      "start": "2026-12-04T08:27",
+      "end": "2026-12-04T15:13",
+      "errors": 0,
+      "classes_checked": 8,
+      "note": "post-fix window 6h46m: job_timeout=0 (last 08:26:00), model_not_found=0 (last 07:52)",
+      "last_job_timeout": "2026-12-04T08:26:00",
+      "last_model_not_found": "2026-12-04T07:52:04"
+    },
+    "minimax_429": {
+      "taxonomy_rev19": {
+        "note": "CORRECTED rev19:族群C is NOT a local-concurrency artifact; it is a DIFFERENT upstream error type (overloaded_error) vs族群A/B (rate_limit_error / 2056 Token Plan).",
+        "group_A": {
+          "fingerprint": "0a5f987247c6",
+          "count": 109,
+          "providerErrorType": "rate_limit_error",
+          "upstream": "Token Plan usage limit reached (2056)",
+          "hours": {
+            "01": 57,
+            "04": 21,
+            "08": 23,
+            "02": 6,
+            "03": 2
+          }
+        },
+        "group_B": {
+          "fingerprint": "53406339ae74",
+          "count": 55,
+          "providerErrorType": "rate_limit_error",
+          "upstream": "Token Plan usage limit reached (2056)",
+          "hours": {
+            "07": 55
+          },
+          "last": "2026-12-04T07:57:07"
+        },
+        "group_C": {
+          "fingerprint": "dcd0a94215c9",
+          "count": 28,
+          "providerErrorType": "overloaded_error",
+          "httpCode": 429,
+          "meaning": "upstream MiniMax server capacity, NOT quota",
+          "hours": {
+            "00": 3,
+            "05": 5,
+            "07": 6,
+            "08": 5,
+            "06": 2,
+            "14": 2,
+            "02": 1,
+            "04": 1,
+            "09": 1,
+            "12": 1,
+            "15": 1
+          },
+          "last": "2026-12-04T15:03:38"
+        },
+        "mutual_exclusion": "minute-level: only 07:02/07:03/07:33 have both families;族群C hours have rate_limit=0 (quota healthy)"
+      },
+      "rev18_claim_RETRACTED": "族群C requires in-flight overlap -> FALSE. 7 events with total in-flight=1 (02:02:25,04:32:48,05:02:51,06:32:02,07:33:23,14:32:18,15:03:38). rev18 also misread dur=0.0m receipts as 'no other job in flight'.",
+      "族群C_timing_fact": "28/28族群C within 0-129s after a job start; but HIGHEST start-density minutes (03:00=77,07:00=83,05:05=57,20:05=56,05:00=45) had ZERO族群C -> density correlated, NOT causal",
+      "fallback": {
+        "candidate_succeeded": 13,
+        "times": [
+          "00:10:35",
+          "01:08:59",
+          "01:09:08",
+          "01:09:13",
+          "01:09:32",
+          "01:09:35",
+          "01:10:29",
+          "01:12:20",
+          "03:07:22",
+          "10:03:37",
+          "10:13:03",
+          "13:04:20",
+          "13:04:23"
+        ],
+        "note": "same-product fallback works"
+      }
+    },
+    "cron_full_audit": {
+      "source": "state/openclaw.sqlite :: cron_jobs (43 jobs)",
+      "failing": {
+        "58fe15dc": "每日論文討論 - error, consecutiveErrors=7, cause=2056 at 07:00, next run tomorrow 07:00"
+      },
+      "resolved_pending": {
+        "b37129c0": "群體智能架構研究 - ok, 952999ms, consecutiveErrors=0 (12-03 timeout old account cleared)"
+      },
+      "all_other_42_jobs": "ok or skipped, consecutiveErrors=0",
+      "skipped_not_fault": [
+        "d82f78e3",
+        "ffc90b7d",
+        "c29eca0f",
+        "3acd15c2"
+      ],
+      "disabled_with_old_error": [
+        "09c7940b"
+      ]
+    },
+    "fallback_chain_status": {
+      "primary": "minimax-portal/MiniMax-M3",
+      "fallbacks": [
+        "minimax/MiniMax-M3",
+        "minimax-portal/MiniMax-M2.7"
+      ],
+      "agents_uniform": "9/9 agents identical",
+      "openai_in_chain": false,
+      "proven_failover": "10:03:37 and 13:04:20 - minimax-portal/M3 candidate_failed -> minimax/M3 candidate_succeeded (first ever observed real same-product failover)",
+      "cross_product_backup": "still 0"
+    },
+    "openai_credit_recheck": {
+      "key_readable_by_rowlet": true,
+      "key_valid": true,
+      "GET /v1/models": "HTTP 200",
+      "POST /v1/chat/completions": "HTTP 429 credit_balance_exhausted ('You have no credits remaining')",
+      "correction": "rev13-rev16 wrongly said rowlet cannot read the openai key (env-only). It IS readable (env=sk-proj-...Bqr87f0A). The failure is credits, not credentials.",
+      "chatgpt_oauth": "still dead - openai-codex apiKey literal is the string 'openai-oauth'"
+    },
+    "provider_timeout": {
+      "minimax": 300,
+      "minimax-portal": 300,
+      "openai": 300,
+      "fixed_by": "mrmime agent at 08:27 (was 90; provider.timeoutSeconds has top priority over job timeoutSeconds)",
+      "cron_bcf270b8": 1500,
+      "cron_e2b00e12": 1500
+    },
+    "quota_window": {
+      "source": "openclaw models status -> 'minimax-portal usage: 5h 75% left 2h 44m'",
+      "history": [
+        {
+          "rev": "rev17",
+          "t": "14:10",
+          "usage": "89% left",
+          "cd": "3h49m"
+        },
+        {
+          "rev": "rev18",
+          "t": "14:38",
+          "usage": "80% left",
+          "cd": "3h20m"
+        },
+        {
+          "rev": "rev19",
+          "t": "15:13",
+          "usage": "75% left",
+          "cd": "2h44m"
+        }
+      ],
+      "meaning": "Token Plan 5h rolling bucket;族群B(2056) zero for 7h16m (last 07:57:07); window resets ~17:58 -> next risk ~17:58-22:58"
+    }
   },
-  "utc_now": 1794982823
+  "utc_now": 1796368677,
+  "scratch_revision": "rev19",
+  "operator_blocked": [
+    "MiniMax Token Plan 5h rolling quota (族群A/B, 2056 rate_limit_error) - Linder (billing)",
+    "openai credit balance = 0 -> no cross-product failover - Linder",
+    "族群C = minimax/minimax-portal upstream overloaded_error - no local lever; retry+fallback only - Linder",
+    "user@1000 TimeoutStopSec=5s (vendor drop-in /usr/lib/systemd/system/user@.service.d/timeout.conf) - root",
+    "bcf270b8 (mrmime) stagger to :07,:37 - Linder (cross-agent)",
+    "':00' minute: 14 jobs start together - Linder",
+    "ChatGPT-OAuth re-login - Linder",
+    "timesyncd NTP egress unstable - root"
+  ],
+  "config_changes_this_run": "none (read-only, credentials read-only)"
 }

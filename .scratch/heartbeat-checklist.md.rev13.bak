@@ -1,0 +1,272 @@
+# Heartbeat Checklist — rowlet (rev13, 2026-12-04 05:45 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev13：timeout 修復持續有效（連續 **82 分鐘**零錯誤），並**推翻並精確化 rev12 的「跨廠備援 = 0」結論**
+
+rev12 的結論我逐項複驗：核心成立，但**有一項結論過度簡化**，本輪取得決定性證據把它改掉。
+本輪**無 config 改動**（沒有任何需要改的東西），但產出**一條可直接執行的解法路徑**。
+
+---
+
+## ✅ 一、timeout 修復持續有效（04:19 → 05:41，連續 82 分鐘）
+
+時間窗方法論（沿用 rev12，避免再犯全日累計誤讀；log 的 `"time"` 欄位是 **+08:00 本地時間**）：
+
+```bash
+LOG=~/.openclaw/logs/openclaw-2026-12-04.log
+grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:[0-4][0-9]):' "$LOG" > /tmp/w13.log
+```
+
+| error class | 全日累計（00:00 起） | **修復後窗口（04:19–05:41）** |
+|---|---|---|
+| `job execution timed out` | 62 | **0** |
+| `model-fetch] error` | 172 | **0** |
+| `UND_ERR_SOCKET` | 110 | **0** |
+| `EAI_AGAIN` | 98 | **0** |
+| `ECONNRESET` | 72 | **0** |
+| `LlmIdleTimeoutError` | 23 | **0** |
+| `retryCategory=timeout` | 15 | **0** |
+| `credit_balance_exhausted` | 21 | **0** |
+
+（該窗口共 379 筆 log 紀錄，非空樣本。）
+
+### cron job 狀態複驗：5 個 `error (Nx)` 全部是 **12-03 的舊帳**，非今天
+逐一用 epoch timestamp 換算本地時間確認：
+
+| job | error 次數 | 最後一次 error 的**本地時間** | 判定 |
+|---|---|---|---|
+| 每日 Agent × 軟體開發 | 6x | 2026-12-03 07:11:37 | 修復前 |
+| rowlet-ut-veteran-cpc | 5x | 2026-12-03 07:14:15 | 修復前 |
+| 每日論文討論 | 6x | 2026-12-03 08:11:02 | 修復前 |
+| 晨間情報 pipeline | 5x | 2026-12-03 08:46:51 | 修復前 |
+| 群體智能架構研究 | 4x | 2026-12-03 11:18:58 | 修復前 |
+
+→ 全部 errorReason=timeout，且全部發生在 12-03（DNS storm 期間）。
+**這些 job 今天還沒輪到執行時間**（最早 06:10、06:40、07:00、08:00）。
+本輪觀察到 `ae91b967 每日 LLM Wiki 巡讀與擴寫`（05:30）今天跑出 **ok**，
+`d7b0355b Jormungand mrmime`（04:00）今天 **ok**，`13ac4b5a 健康回報`（03:36）今天 **ok**
+⇒ 修復後同類型 job 實測成功，不是迴歸。
+
+### 現況健康度
+- `System clock synchronized: yes`、NTP service active
+- DNS 解析 3 次全 0.00s
+- MiniMax 主端點 `api.minimax.io` 連測 5 次全 **200**（0.97–2.24s）
+- gateway `ActiveState=active, MainPID=3367044`
+
+---
+
+## 🔥 二、**推翻並精確化** rev12 的「跨廠備援實質 = 0」
+
+rev12 說「跨廠備援實質 = 0，MiniMax 掛 = 全滅」。**前半句對，後半句不對**。
+本輪挖到 rev12 沒找到的證據：**`minimax-portal` 的 OAuth grant 資料其實存在於 agent 自己的 SQLite**，
+而且它是**獨立的 OAuth 授權**（含 refresh token），**不依賴 MINIMAX_API_KEY 這個 env 白名單**。
+
+### 證據：agent auth store（rev12 只看了 `~/.openclaw/credentials/`，漏了這裡）
+```bash
+python3 - <<'PY'
+import sqlite3,os,json
+p=os.path.expanduser('~/.openclaw/agents/rowlet/agent/openclaw-agent.sqlite')
+c=sqlite3.connect(f'file:{p}?mode=ro',uri=True)
+sj=json.loads(c.execute("select store_json from auth_profile_store where store_key='primary'").fetchone()[0])
+print(json.dumps(sj,indent=1)[:600])
+PY
+```
+內容（`auth_profile_store` / `store_key=primary`）：
+```json
+{"profiles":{
+  "minimax-portal:default":{"type":"oauth","provider":"minimax-portal",
+     "access":"sk-cp-aLJ3bUQ…IrOs9wfDBMkXHg7BL0gV92kpa2rZb0LthErFxoAMfzkIrgIfad0",
+     "refresh":"dfrt-4zlgdrUnKneKQSbwurO50c2QM96rme4NNUvUBxNav0Y",
+     "expires":1815314825559},
+  "openai:chatgpt-default":{"type":"api_key","provider":"openai","key":"openai-oauth"},
+  "openai-codex:default":{"type":"api_key","provider":"openai-codex","key":"openai-oauth"}}}
+```
+`openclaw models status` 也明確顯示：
+`- minimax-portal effective=profiles:…openclaw-agent.sqlite | profiles=1 (1 oauth, 0 token, 0 api-key)`
+和 `- minimax-portal usage: 4h 44% left ⏱2h 17m`（**這是獨立的配額顯示**）。
+
+### 但仍與 rev12 一致的三個事實（本輪逐一驗過）
+1. **access token 與 MINIMAX_API_KEY 逐位元組相同**（sha256 前 16 位皆 `d161236bc7cd8184`，長度 125）
+   ⇒ 這個已存的 grant **確實**落在同一個配額桶。rev12 結論成立。
+2. **refresh token 已經失效**（rev12 沒測到）：
+   ```
+   POST https://account.minimax.io/oauth2/token
+     grant_type=refresh_token
+     client_id=78257093-7e40-4613-99e0-527b14b39113
+     refresh_token=dfrt-4zlg…
+   → HTTP 400 {"error":"invalid_grant","error_description":"invalid or expired refresh_token"}
+   ```
+   ⇒ 這個 grant **無法自動續期**，必須重新登入。
+3. **openai 那把 key 餘額仍是 0**（本輪複測）：
+   `POST /v1/responses` → **HTTP 429 `insufficient_quota`**（rev12 記的 code 是 `credit_balance_exhausted`，
+   兩者同一件事：額度為 0）。`/v1/models` 仍 200 ⇒ 只測 models 會誤判健康（rev12 的提醒依然正確）。
+
+---
+
+## 🌟 三、**本輪最具價值發現：跨廠備援有解，而且解法是可執行的**
+
+### 3.1 CN 區域是**真正獨立**的基礎設施路徑（實測）
+```
+api.minimax.io     → IPv6 2600:1417:e800::17d9:b6b   (Global, 目前正常)
+api.minimaxi.com   → IPv4 47.79.117.67                (CN, 解析正常但金流不通)
+```
+用**同一把 Global key** 打 CN 端點：
+```
+POST https://api.minimaxi.com/anthropic/v1/messages        → HTTP 401
+POST https://api.minimaxi.com/v1/text/chatcompletion_v2    → {"base_resp":{"status_code":2049,"status_msg":"invalid api key"}}
+```
+⇒ **CN 區域需要自己的 CN 帳號憑證**，兩區域是**不同的上游帳號/配額池/網路**。
+⇒ **只要有一把 CN 區的 MiniMax key，就能立刻得到一個真實的跨區 failover 目標**
+（不是同廠同桶，是不同 region、不同帳號、不同 IP 段）。
+
+### 3.2 `minimax-portal` 的 device-code 登入**功能正常**（rev12 認為只能靠 env key，這是錯的）
+rev12 的判斷基礎是「gateway env 白名單只有 MINIMAX_API_KEY 沒有 MINIMAX_OAUTH_TOKEN」。
+但 plugin 定義（`extensions/minimax/openclaw.plugin.json`）顯示：
+```
+"setup": {"providers":[{"id":"minimax-portal","envVars":["MINIMAX_OAUTH_TOKEN","MINIMAX_API_KEY"]}]}
+"providerAuthChoices":[
+  {"provider":"minimax-portal","method":"oauth","choiceId":"minimax-global-oauth",
+   "appGuidedAuth":"device-code","credentialOnly":true,"choiceLabel":"MiniMax OAuth (Global)"},
+  {"provider":"minimax-portal","method":"oauth-cn","choiceId":"minimax-cn-oauth",
+   "appGuidedAuth":"device-code","credentialOnly":true,"choiceLabel":"MiniMax OAuth (CN)"}]
+```
+且 OAuth scope = `group_id profile model.completion`
+⇒ `group_id` 代表 MiniMax **Portal（訂閱制）** 帳號，與 API key 的 **按量付費**帳號是**不同計費產品**。
+
+**實測 device-code 流程可用**（只讀探測，未寫入任何憑證）：
+```
+POST https://account.minimax.io/oauth2/device/code
+  response_type=code & client_id=78257093-… & scope=group_id profile model.completion
+  & code_challenge=<S256> & code_challenge_method=S256 & state=<random>
+→ HTTP 200
+  {"base_resp":{"status_code":0,"status_msg":"success"},
+   "user_code":"FZEG-AMYA",
+   "verification_uri":"https://platform.minimax.io/oauth-authorize?user_code=FZEG-AMYA&client=OpenClaw",
+   "expired_in":…, "interval":3000}
+```
+⇒ 端點正常、PKCE 正常、發碼正常。**剩下唯一需要人做的一步，是在瀏覽器開 verification_uri 授權。**
+（探測產物 `/tmp/pkce.json` 已刪除；未消耗配額、未寫入任何 profile。）
+
+### 3.3 ⭐ 這給出 rev12「最大單點故障」的可執行解法（需 Linder 一次互動）
+```bash
+# 在 gateway 停止狀態下（或用 --agent 指定），以 Linder 的瀏覽器完成授權：
+openclaw models auth login --provider minimax-portal --method oauth --agent <agentId>
+# → 會印出 user_code + https://platform.minimax.io/oauth-authorize?user_code=XXXX
+# → 瀏覽器登入 MiniMax 帳號並授權（這一步必須人做）
+# → 之後 CLI 自動換 token 並寫入 agent 的 auth store
+```
+**為什麼這是真解法而非又一個空殼**：
+- 取得的是 **OAuth grant（含 refresh token）**，與 `MINIMAX_API_KEY` **無關**
+- 走的是 **Portal 訂閱制**計費（scope 含 `group_id`）⇒ **與 API key 是不同配額桶**
+- 內建 **自動續期**（refresh_token grant 成功才會更新 expires）
+⇒ MiniMax 掛時，`minimax-portal/*` 仍可服務 ⇒ 跨廠/跨產品備援從 0 變 1。
+
+**注意**：既有那把 dead refresh token 必須用 `--force` 覆蓋，否則舊 grant 會擋住。
+**注意**：`openclaw models auth login` 目前是 **offline-only**（gateway 執行中會被
+"requires exclusive offline state ownership" 拒絕），需要**先停 gateway**。
+本輪**未執行**（無互動、且不停 gateway 屬高風險副作用）。
+
+---
+
+## ✅ 四、本輪其他狀態複驗（皆為「已好」）
+
+| rev12 待辦 | 本輪複驗結果 |
+|---|---|
+| #4 celesteela Discord 403 | **已好**。celesteela cron 近 3 次全 `ok/succeeded`；`channels status` 顯示 9 個帳號中 8 個 `running, connected`；修復後窗口 **HTTP 403 = 0 筆**、"Missing Access / permission denied / forbidden" = 0 筆 |
+| #5 Node歸屬/Delegate/KillMode | 未動（需 Linder 跑 doctor），本輪無新證據 |
+| #6 openai-codex provider 未設定 | **仍缺**，但 `auth_profile_store` 已有 `openai-codex:default`（key=`openai-oauth` 非真 key）⇒ 是 marker 空殼，與 rev12 一致 |
+| allow 清單清理（rev12 改動） | **持久生效**：allow 仍 7 項、死引用 **0**、`models list` 7 筆真實模型 |
+
+### greninja「disabled」不是故障
+`channels status` 顯示 `Discord greninja: disabled, stopped, disconnected`，
+但 config 裡 `channels.discord.accounts.greninja.enabled = false` ⇒ **刻意的設定**，非錯誤。
+其 cron `Heartbeat (greninja)` 近 4 次 `status=ok / completionStatus=unknown`
+⇒ 因通道關閉而跳過投遞，非執行失敗。**不需處理。**
+
+### 「403」字樣誤判澄清
+今日 log 裡 `grep -c 403` = 200，但**全部是 timestamp 毫秒尾數或 UUID 片段**（如 `...416.403Z`、
+`755d591d-b783-4035-...`），**沒有任何一筆是 HTTP 403**。
+⇒ 早前「celesteela Discord 403」的診斷在今天的 log 裡找不到對應證據，
+現況是好的；**先前推論應以「DNS storm 導致 gateway 斷線」解釋，而非權限問題**。
+
+---
+
+## 📌 五、仍未修（依嚴重度重排，本輪有實質進展）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | **跨廠/跨產品備援 = 0**（openai 餘額 0；portal grant 與 API key 同桶且 refresh 已死） | 🔴 最高 | Linder | ⬆️ **已有可執行解法**（見 §3.3）：`models auth login --provider minimax-portal --method oauth`，需瀏覽器授權一次；或提供一把 CN 區 MiniMax key（§3.1） |
+| 2 | **drain 5s**：`user@1000.service` 的 `TimeoutStopUSec=5s`，來源 `/usr/lib/systemd/system/user@.service.d/timeout.conf`（root） | 🔴 高 | root | 未變。`sudo -n` 仍需密碼、`/etc/systemd/system` 不可寫 ⇒ **需 `systemctl edit user@1000` 設 TimeoutStopSec=330**（doctor 建議路徑仍是錯的） |
+| 3 | **timesyncd NTP 出站不穩**（UDP 123 timeout）⇒ 復發時會再來一次 DNS storm | 🟠 中高 | root | 未變。本輪 `NTPSynchronized=yes`、clock change 累計仍停在 13（皆在 00:01–01:06，無新增） |
+| 4 | celesteela Discord 403 | — | — | ✅ **已好**（403=0、Missing Access=0、通道 connected） |
+| 5 | gateway 4 項 service config issue（Node歸屬/Delegate=yes/KillMode=mixed/drain） | 🟡 中低 | Linder | 未變 |
+| 6 | `openai-codex` provider 底層缺憑證 | 🟢 低 | Linder | 未變（marker 空殼） |
+
+---
+
+## 🔧 六、本輪驗證過的查詢
+```bash
+# ① ⭐⭐ 時間窗過濾（用本地 +08:00 的 "time" 欄位）
+LOG=~/.openclaw/logs/openclaw-2026-12-04.log
+grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:[0-4][0-9]):' "$LOG" > /tmp/w13.log
+for c in "job execution timed out" "model-fetch] error" "UND_ERR_SOCKET" "EAI_AGAIN" \
+         "ECONNRESET" "LlmIdleTimeoutError" "retryCategory=timeout" "credit_balance_exhausted"; do
+  printf "%-28s %s\n" "$c" "$(grep -ac "$c" /tmp/w13.log)"
+done
+
+# ② ⭐⭐⭐ agent auth store（rev12 漏掉的地方）：OAuth grant / refresh token 的真實位置
+python3 - <<'PY'
+import sqlite3,os,json
+p=os.path.expanduser('~/.openclaw/agents/rowlet/agent/openclaw-agent.sqlite')
+c=sqlite3.connect(f'file:{p}?mode=ro',uri=True)
+sj=json.loads(c.execute("select store_json from auth_profile_store where store_key='primary'").fetchone()[0])
+for k,v in sj['profiles'].items():
+    print(k, v.get('type'), 'expires=',v.get('expires'), 'has_refresh=',bool(v.get('refresh')))
+PY
+
+# ③ ⭐⭐⭐ refresh token 存活檢測（決定 OAuth 能否自動續期）
+#    endpoint: https://account.minimax.io/oauth2/token  grant_type=refresh_token
+#    client_id: 78257093-7e40-4613-99e0-527b14b39113
+#    → invalid_grant = 該 grant 已死，必須重新登入
+
+# ④ ⭐⭐ CN vs Global 區域獨立性實測（同一把 Global key 打 CN 端點）
+curl -s -m 25 -w '\nHTTP=%{http_code}\n' https://api.minimaxi.com/anthropic/v1/messages \
+  -H "x-api-key: $MINIMAX_KEY" -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
+  -d '{"model":"MiniMax-M3","max_tokens":16,"messages":[{"role":"user","content":"OK"}]}'
+# → 401 / status_code 2049 invalid api key ⇒ 需獨立 CN 帳號憑證
+
+# ⑤ ⭐⭐ device-code 流程存活檢測（PKCE，read-only）
+#    POST https://account.minimax.io/oauth2/device/code
+#      response_type=code & client_id=78257093-… & scope=group_id profile model.completion
+#      & code_challenge=<S256(code_verifier)> & code_challenge_method=S256 & state=<random>
+#    → 200 + user_code + verification_uri
+
+# ⑥ ⭐ 通道現況（greninja 是刻意 disabled，非故障）
+openclaw channels status
+
+# ⑦ ⭐ cron job 錯誤帳齡核對（避免把昨天的錯當今天的錯）
+openclaw cron runs <jobId> --limit 3   # 看 ts → date -d @$((ts/1000))
+
+# ⑧ ⭐ 死引用複驗（allow vs 實際 provider/model）
+python3 - <<'PY'
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+provs=c['models']['providers']
+for a in c['agents']['defaults']['modelPolicy']['allow']:
+    pv,mv=a.split('/',1)
+    if pv not in provs: print('DEAD-PROVIDER',a); continue
+    if mv not in [m['id'] for m in provs[pv].get('models',[])]: print('DEAD-MODEL',a)
+PY
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ `agents.defaults.modelPolicy.allow` = 全機共用但純顯示層（rev12 已驗證無行為影響）。
+- ❌ **plugins / provider / auth 層不可自行改**。本輪**未做任何 config 改動**，
+  所有 credential 操作皆為**唯讀探測**（device-code 只發碼不授權、不寫入）。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。

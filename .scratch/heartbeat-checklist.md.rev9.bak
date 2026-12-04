@@ -1,0 +1,191 @@
+# Heartbeat Checklist — rowlet (rev9, 2026-12-04 03:45 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# 🔥 rev9：推翻 rev8 的「429 是唯一根因」，找到真正的第一因＝**timeout wall**
+
+rev8 整份 scratch 的主軸是「429 併發上限」。本輪用 job 狀態 + session 資料庫逐條比對，發現
+**8 個 ce>0 的 job，100% 是 timeout，不是 429**。429 只是症狀，timeout 才是牆。
+
+## ✅ 決定性證據 #1：失敗 job 的 `lastDurationMs` == `timeoutSeconds`（精確相等）
+
+| job | timeoutSeconds | lastDurationMs | ce | lastError |
+|---|---|---|---|---|
+| bcf270b8 heartbeat-mrmime | 420 | 420148 | 1 | cron: job execution timed out |
+| ae91b967 每日 LLM Wiki | 1800 | 1800587 | 4 | 同上 |
+| d7b0355b Codex A2A | 2400 | 2400602 | 5 | 同上 |
+| a72cb46b 每日 Agent 潮流研究 | 3600 | 3695720 | 6 | 同上 |
+| 08b7c00b rowlet-ut-cpc | 1800 | 2053660 | 5 | 同上 |
+| 58fe15dc 每日論文討論 | 2400 | 4167590 | 6 | 同上 |
+| 45ccf4e9 晨間情報 | 2400 | 2810510 | 5 | 同上 |
+| b37129c0 群體智能架構 | 2400 | 2400670 | 4 | 同上 |
+
+→ **8/8 timeout-kills, 0 個其他原因。** 每一個 `lastError` 都是 `job execution timed out (last phase: model-call-started)`。
+→ 今日 log 內 `job execution timed out` 共 **54 筆**；phase 分佈：`model-call-started` 60 / `tool-execution-started` 32。
+
+## ✅ 決定性證據 #2：agent 其實把工作做完了，是被 timeout 砍掉
+
+查 `~/.openclaw/agents/mrmime/agent/openclaw-agent.sqlite` 的 `session_windows`：
+
+| session | timeout | 實際 duration | agent 最後一則訊息 |
+|---|---|---|---|
+| 4e1f2fd6 (03:31 這輪) | 420s | 420.1s | +413.1s（差 7 秒就被砍）|
+| 46aec34c | 1200s | 1200.0s | +1097.9s |
+| fc14d317 | 1200s | 1200.5s | +1055.3s |
+
+`lastAssistantMessage` 內容顯示 agent **已經產出結論**（例：4e1f2fd6 =「Confirmed: OpenAI credit is still exhausted… Let me record the state and update memory.」），
+只是還沒走完收尾（寫 memory / 更新 scratch / 回報）就被 timeout 砍斷 → job 記 error。
+⇒ **這不是「做不完」，是「做太多、收尾被砍」。** 修法是「給夠時間」或「讓它早點收尾」，不是「換模型」。
+
+## ✅ 決定性證據 #3：90 秒 idle timeout 的來源已定位（這才是真正的 killer）
+
+log 中 `LlmIdleTimeoutError elapsedMs=90003` **精確等於 90 秒**。追 OpenClaw dist 原始碼：
+
+`~/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw/dist/attempt-BPZIhDRk.mjs`
+```js
+const DEFAULT_LLM_IDLE_TIMEOUT_MS=12e4;      // 120s
+const CRON_LLM_IDLE_TIMEOUT_MS=6e4;          // 60s  ← cron 專用，本來更嚴
+...
+function resolveLlmTimeoutMs(e,t){
+  const s=asPositiveFiniteNumber(t?.modelRequestTimeoutMs);
+  if(s!==void 0) return clampTimeoutMs(Math.min(s,...i));   // ← 這行直接蓋掉 cron 的 60s
+  ...
+  return clampTimeoutMs(Math.min(l,u?CRON_LLM_IDLE_TIMEOUT_MS:c))
+}
+```
+而 `~/.openclaw/openclaw.json`：
+```json
+"minimax":         { "timeoutSeconds": 90, ... }
+"minimax-portal":  { "timeoutSeconds": 90, ... }
+"openai":          { "timeoutSeconds": 90, ... }
+```
+⇒ **`modelRequestTimeoutMs`（provider 的 timeoutSeconds=90）優先於 cron 的 60s 硬上限**，
+   所以每次模型卡住都會精準燒掉 90 秒。一個 420s 的 job 只夠燒 **4 次** 90s（420/90 = 4.67），
+   之後就被 job timeout 砍掉 → ce+1。
+⇒ **真正的 killer = provider timeoutSeconds=90 蓋掉 cron 60s 上限 + job timeoutSeconds 太小。**
+
+## ✅ 決定性證據 #4：上游 MiniMax 現在是健康的（不是上游故障）
+
+本輪 03:38–03:45 對 `https://api.minimax.io/anthropic/v1/messages` 做了完整實測：
+
+| 測試 | 結果 |
+|---|---|
+| 單發小 prompt (x-api-key) | HTTP 200 / 0.85s |
+| 5 並發小 prompt | 5/5 = 200, 0.86–1.47s |
+| 大 context 118k tokens | HTTP 200 / 4.0s |
+| 3 並發大 context (118k) | 3/3 = 200, 1.29–1.79s |
+| streaming 大 context + thinking | HTTP 200 / 5.2s, 完整 stream 事件 |
+| streaming 小 prompt | HTTP 200 / 0.92s |
+| **minimax-portal oauth (Bearer) 路徑** | **HTTP 200 / 0.92s** |
+| M3 / M2.7 / M2.7-highspeed 各單發 | 3/3 = 200 |
+
+⇒ **上游完全正常。** 所以：
+- rev8「429 = in-flight 併發上限」→ 對，但不是目前的瓶頸（03:15 之後 **429 = 0**）。
+- 90 秒 hang **不是上游慢**，而是當下上游瞬時停頓 + 90s 客戶端 deadline 太短 + job timeout 只夠燒 4 次。
+
+## 🔄 rev8 三個假設的實測裁決
+1. ❌「429 是主因」→ 錯。8/8 失敗是 timeout；03:15 後 429 = 0。
+2. ❌「多個 heartbeat 撞同一分鐘才抽乾桶」→ 錯。**排程完全沒有碰撞**：
+   心跳分佈在 :08/:11/:15/:19/:22/:27/:31/:33/:38（每 30 分鐘一輪，間隔 3–6 分鐘）。
+   而 429 集中minute :09(17 次)/:11(20 次)/:53(6 次) —— **:09 與 :53 根本沒有任何 job 排程**。
+   真相：429 是**前一分鐘起跑的 job 的重試尾巴**，不是碰撞。
+3. ✅「OpenClaw 立即重試 = 放大器」→ **成立且已量化**：
+   - 今日 429 跨 **7 個 agent、188 分鐘**（16:02–19:10 UTC）。
+   - 單 agent 最高 **requestNumber=57**（charizard）。
+   - 相鄰 429 間隔 **median 1.84s / min 0.024s** → 幾乎瞬間重試。
+   - 但這是**症狀迴圈**，不是第一因（第一因是 90s deadline 燒光 timeout 預算）。
+
+## 📌 仍未修（需 Linder 授權；本輪未越界）
+1. ⭐⭐⭐ **provider `timeoutSeconds` 90 → 拉高（建議 240–300）**，讓 cron 的 `CRON_LLM_IDLE_TIMEOUT_MS=60s`
+   生效邏輯不被覆蓋；同時把 failed job 的 `timeoutSeconds` 從 420/1800/2400 往上調
+   （agent 其實已完成工作，只是收尾被砍）。**這是唯一能直接消滅 ce>0 的修法。**
+   ⚠️ 這動 `openclaw.json` 的 `models.providers`，= 全機影響，需授權。
+2. ⭐⭐ **provider 層無法用 per-job 覆寫** → 需要確認是否有 per-agent / per-job 的 timeout 覆寫機制
+   （`model.requestTimeoutMs` 在 job payload 層沒有暴露）。若有，先只改 8 個壞 job 試點。
+3. ⭐⭐ **跨廠冗餘實際 = 0**：本輪實測三把 openai key 全部失效：
+   - `~/.openclaw/secrets/openai-api-key.txt`（provider `openai` 用的）→ HTTP 429 `credit_balance_exhausted`
+   - `sk-proj-A6wzwGvP…`（`openai:default`，7 個 agent 共用）→ HTTP 429 `credit_balance_exhausted`
+   - `sk-proj-Hx8sHN__…`（`openai:models-json`）→ HTTP 401 `invalid_api_key`
+   - `openai-oauth` 只是 auth_profile_store 裡的**空殼 alias**（無 backing secret）；`openai-codex` provider **根本沒設定**
+   ⇒ 需要真的補一組有效 key（或 Anthropic / Gemini）。
+4. ⭐ **celesteela Discord 403**：管理員在 channel 1338836482420510764 給 ptcg bot 勾 View Channel (0x400)。
+5. ⭐ **taskflow-tools 停用**：`plugins.entries."taskflow-tools".enabled = false`（今日 **5,472** 次錯誤，8 tool 全日 0 呼叫）。
+6. 移除 `minimax-portal/*` 從 `agents.defaults.modelPolicy.allow`（拿掉多餘別名）。
+
+## ✅ 本輪我已自行套用（僅動我自己的 job）
+- 無新改動（本輪只做診斷）。rev8 已套用的 `d82f78e3` model/fallbacks 保留不動。
+- 備份：`.scratch/heartbeat-checklist.md.rev8.bak`（rev8 原文完整保留）。
+
+## 📊 本輪健康度（03:38–03:45 實測）
+- 36 個 job，**28 個 ce=0**；8 個 ce>0 = 上表 8 個（皆 timeout-kill）。
+- ⚠️ **8 個 ce>0 全部都是 12-03 的舊傷**，今天還沒輪到執行（下一輪 05:30–08:00）→ 不能斷言現在還是壞的。
+- 唯一今天真的跑過又失敗的：`bcf270b8`（heartbeat-mrmime，03:31 起，420.1s 被砍）。
+- ✅ **03:15 之後 429 = 0**（rev8 實驗後上游就沒再限流）。
+- ✅ 網路層：重啟（01:18:37）後 `UND_ERR_SOCKET` = 0（今日 166 全在重啟前，最後一筆 01:08:53）。
+- ✅ 真 quota 2056 = 0；`Token Plan rate limit`(2062) = 8 行 = 4 事件。
+- gateway `active`、load 0.48、mem 10/31 Gi、disk 82%。
+- ⚠️ `openclaw gateway status` 報 **7 項 service config issue**（PATH 含 nvm、Node 版本錯配、
+  缺 `Delegate=yes` cgroup 隔離、`TimeoutStopSec=90`、缺 `KillMode=mixed`）→ 影響 drain 與未來升級，建議 `openclaw doctor`。
+
+## 🔧 驗證過的 grep / 查詢（rev9，安全模式）
+```bash
+LOG=~/.openclaw/logs/openclaw-$(date +%F).log
+# ① 真正的失敗原因：timeout 而非 429
+openclaw automations list --json | python3 -c "
+import json,sys
+for j in json.load(sys.stdin)['jobs']:
+    st=j.get('state') or {}; p=j.get('payload') or {}
+    ce=int(st.get('consecutiveErrors') or 0)
+    if ce: print(j['id'][:8], 'timeout=',p.get('timeoutSeconds'),'dur=',st.get('lastDurationMs'),'|',st.get('lastError'))
+"
+# ② timeout 事件數 + phase 分佈
+grep -c 'job execution timed out' "$LOG"
+grep 'job execution timed out' "$LOG" | grep -oE 'last phase: [a-z-]+' | sort | uniq -c
+# ③ 90 秒 idle timeout（本輪第一因）
+grep -c 'LlmIdleTimeoutError' "$LOG"
+grep 'LlmIdleTimeoutError' "$LOG" | grep -oE 'elapsedMs=[0-9]+' | sort | uniq -c | head
+# ④ 排程碰撞檢查（證明沒有碰撞）
+openclaw automations list --json | python3 -c "
+import json,sys
+from collections import defaultdict
+m=defaultdict(list)
+for j in json.load(sys.stdin)['jobs']:
+    for part in (j.get('schedule') or {}).get('expr','').split():
+        for v in (part.split('/')[0][1:] if part.startswith('*') else part).split(','):
+            try: m[int(v)].append(j['id'][:8])
+            except: pass
+for k in sorted(m):
+    if len(m[k])>1: print('collision :%02d'%k, m[k])
+"
+# ⑤ session 層：agent 做到哪一步才被砍（證明「做完了但被砍」）
+python3 - <<'EOF'
+import sqlite3,os
+p=os.path.expanduser('~/.openclaw/agents/mrmime/agent/openclaw-agent.sqlite')
+con=sqlite3.connect(f'file:{p}?mode=ro',uri=True); cur=con.cursor()
+for r in cur.execute("""SELECT status,started_at,ended_at,
+  json_extract(row_transcript_json,'$.lastAssistantMessage.text')
+  FROM session_windows WHERE session_key LIKE '%bcf270b8%' ORDER BY created_at DESC LIMIT 6"""):
+    print(r[0], round((r[2]-r[1])/1000,1),'s |',(r[3] or '')[:90])
+EOF
+# ⑥ 上游是否健康（自己實測，不要只看 log）
+KEY=$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))['models']['providers']['minimax']['apiKey'])")
+curl -s -o /dev/null -w "HTTP %{http_code} %{time_total}s\n" https://api.minimax.io/anthropic/v1/messages \
+  -H "x-api-key: $KEY" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+  -d '{"model":"MiniMax-M3","max_tokens":32,"messages":[{"role":"user","content":"say OK"}]}'
+# ⑦ provider timeoutSeconds 現況（第一因所在）
+python3 -c "
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+for n,p in c['models']['providers'].items(): print(n,'timeoutSeconds=',p.get('timeoutSeconds'))
+"
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ❌ 其他 agent（charizard / roaringmoon / mrmime / 健康回報…）的 job 屬跨 agent，**需 Linder 授權才動**。
+- ❌ 動 `openclaw.json` 的 plugin / provider / auth 層 = 全機影響，**需 Linder 授權**。
+- ⚠️ 改 cron payload 前先備份 `openclaw.json`（`cp ~/.openclaw/openclaw.json /tmp/openclaw.json.bak.$(date +%s)`）。

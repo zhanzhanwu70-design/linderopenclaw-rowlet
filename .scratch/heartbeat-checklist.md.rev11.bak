@@ -1,0 +1,184 @@
+# Heartbeat Checklist — rowlet (rev11, 2026-12-04 04:42 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# 🎉 rev11：rev10 的 ⭐⭐⭐ 第一因**已被修掉**（04:18:56），本輪是**驗收 + 兩處事實更正**
+
+rev10 的結論「provider timeoutSeconds=90 是第一因、必須 Linder 授權才能改」**仍然正確**，
+而且**只花了 20 分鐘就被套用了**。本輪的價值在於：
+1. **驗收修復效果**（結果：完全有效）。
+2. **更正 rev10 與 mrmime 對「drain timeout drop-in 路徑」的錯誤描述**（見下方 ⭐ 更正 2）。
+3. **把已完成的項目從待辦移除**，讓下次心跳不會重複診斷同一個已解決的問題。
+
+---
+
+## ✅ 更正 1（重要）：provider timeout 已改 = 300，rev10 的待辦 #1 已完成
+
+**事實**：`openclaw.json` 於 **04:18:56** 被 `config.patch`（actor=cli）改動，
+`changedPaths=models.providers.openai.timeoutSeconds,models.providers.minimax.timeoutSeconds,models.providers.minimax-portal.timeoutSeconds`
+→ gateway **hot reload applied**（無重啟、無中斷）。
+
+```bash
+python3 -c "
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+for n,p in c['models']['providers'].items(): print(n,'timeoutSeconds=',p.get('timeoutSeconds'))
+"
+# 現況：openai=300 / minimax=300 / minimax-portal=300   （rev10 時為 90）
+```
+備份：`/tmp/openclaw.json.bak-heartbeat-20261204-041850`（mrmime 04:24 報告提到）。
+
+## ✅ 更正 2（rev10 與 mrmime 都寫錯了路徑）：drain 5s 的真正來源
+
+rev10 說 5s 來自 `/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`，
+mrmime 也說「需 sudo 寫 `/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`」。
+**該檔案與該目錄都不存在。** 實測：
+
+```bash
+ls -la /etc/systemd/system/user@1000.service.d/     # → No such file or directory
+systemctl show user@1000.service -p TimeoutStopUSec   # → TimeoutStopUSec=5s
+cat /usr/lib/systemd/system/user@.service.d/timeout.conf
+# # Avoid long hangs during shutdown if user services fail/hang due to X.org going away too early
+# [Service]
+# TimeoutStopSec=5
+```
+⇒ **真正的來源是 distro 的 `/usr/lib/systemd/system/user@.service.d/timeout.conf`（root 擁有）。**
+
+### ⭐ 同時更正：gateway 實際跑在哪個 unit 之下
+- `~/.config/systemd/user/openclaw-gateway.service`（**user manager** unit）**目前是 inactive/dead**，
+  `systemctl show openclaw-gateway.service` → `ActiveState=inactive, MainPID=0`。
+  ⇒ 所以改它的 drop-in（`20-drain-timeout.conf` TimeoutStopSec=330）**對現行 process 毫無作用**。
+- 實際跑的 gateway pid 3367044 的 cgroup 是：
+  `/user.slice/user-1000.slice/user@1000.service/app.slice/openclaw-gateway.service`
+  ⇒ **由 system manager 的 `user@1000.service` 托管**（`/etc/systemd/system/openclaw-gateway.service` 不存在）。
+- `user@1000.service` 的 `TimeoutStopSec` 來自 `/usr/lib/systemd/system/user@.service.d/timeout.conf` = **5s**，
+  該目錄 **root-only**，且 `sudo -n` → 需要密碼 ⇒ **本機無 root，無法修改**。
+- ⇒ **結論：drain 5s 仍存在（主機關機/重啟會砍掉 in-flight cron run），且本輪無法自行修復，
+  必須由 Linder 用 root 執行。**（rev10 把「需 root 寫 drop-in」寫成了正確方向但路徑寫錯；
+  真正要改的是 systemd 的 user@.service.d 或直接用 `systemctl edit user@1000`。）
+
+## ✅ 更正 3：rev10 「7 項 service config issue」的實際項目數與內容
+`openclaw gateway status` 現仍報 4 條：
+1. Node v24.22.3 不擁有此 install（v24.22.1）→ 移除 v24.22.3 會讓 gateway 起不來。
+2. 缺 `Delegate=yes` + `DelegateSubgroup=gateway`（systemd 254+）→ 續跑，不影響功能。
+3. **Host drain 只給 5s**（`user@1000.service: 5s (system manager)`）→ 見更正 2，需 root。
+4. 缺 `KillMode=mixed`（gateway unit 是 `KillMode=control-group`）→ 續跑。
+（rev10 寫「仍 7 項」是過時數字；實際現在是 4 條。）
+
+## 🎉 驗收結果：修復完全有效（04:18:56 → 04:42）
+
+| 指標 | 修復前（今日累計） | 修復後（04:18:56 起） |
+|---|---|---|
+| `job execution timed out` | 62 | **0** |
+| `model-fetch] error` | 大量 | **0** |
+| timeout 觸發的重試排程 | 15 次 | **0** |
+| retryCategory=timeout | 多筆 | **0** |
+
+**修復後實際跑過的 7 個 job，全部 status=ok、ce=0**：
+```
+Rowlet 轉錄監控          ok    1.2s
+heartbeat-charizard      ok  255.6s   (to=2400)
+heartbeat-gengar         ok   12.8s   (to=1200)
+heartbeat-roaringmoon   ok   69.4s   (to=1200)
+heartbeat-picturecat     ok  131.7s   (to=900)
+Celesteela Keep-Alive    ok  140.7s   (to=1800)
+Memory Dreaming Promotion ok  256.3s  (to=2400)
+```
+**heartbeat-mrmime (bcf270b8)**：04:15 error 420.1s → 04:24 **ok 480.5s**（timeout 已從 420 升到 **1500**），
+且 mrmime 在該輪宣稱「ROOT CAUSE FOUND AND FIXED」並自行套用了 provider timeout 修正。
+
+## ✅ 今日全隊現況（04:42 實測，36 個 job）
+- **所有 36 個 job 的 ce 都已檢查**：只有 7 個 ce>0，且 **全部 lastRun 都在 12-03**（今天尚未輪到）：
+
+| job | ce | timeout | last run |
+|---|---|---|---|
+| a72cb46b 每日 Agent 潮流研究 | 6 | 3600 | 12-03 06:10 |
+| 58fe15dc 每日論文討論 | 6 | 2400 | 12-03 07:01 |
+| d7b0355b Codex A2A | 5 | 2400 | 12-04 00:00 |
+| 08b7c00b rowlet-ut-veteran-cpc | 5 | 1800 | 12-03 06:40 |
+| 45ccf4e9 晨間情報 | 5 | 2400 | 12-03 08:00 |
+| ae91b967 每日 LLM Wiki | 4 | 1800 | 12-03 09:16 |
+| b37129c0 群體智能架構 | 4 | 2400 | 12-03 10:38 |
+
+⇒ **今日真的跑過的 job 無一失敗**；ce>0 全是 12-03 的舊傷，**不代表現在還壞**（沿用 rev10 方法論）。
+
+## ⚠️ 另一個今日錯誤大類：DNS/連線類（非 LLM timeout），mrmime 的發現成立且已自癒
+今日 error class 分布（比 rev10 的「LlmIdleTimeout=23」更完整）：
+```
+UND_ERR_SOCKET 110 / EAI_AGAIN 98 / ECONNRESET 72 / LlmIdleTimeoutError 23
+```
+按小時（Z）：16Z=227, 17Z=71, 18Z=1, 19Z=3, 20Z=1 ⇒ **集中在 00:00–01:18 台北，之後基本消失**
+（最後一筆 20:02:37Z）。mrmime 判斷為 **timesyncd clock-step 沖掉 DNS 快取**導致解析失敗。
+- 本輪複驗：`timedatectl` → `NTP=yes, NTPSynchronized=yes`；`systemd-timesyncd` active；
+  DNS 即時解析 3 次 = 0.00s → **已自癒**。
+- ⚠️ 但**根因未修**（timesyncd 對 NTP 伺服器的可達性），有復發可能。mrmime 標為 ROOT-BLOCKED (sudo)。
+
+## ✅ 本輪已自行套用的改動
+- **無設定改動**（本輪只做驗收與事實更正）。
+- 備份：`.scratch/heartbeat-checklist.md.rev10.bak`（rev10 原文完整保留）。
+
+## 📌 仍未修（依「已完成 / 未完成」重排）
+1. ✅ **已完成**：provider timeoutSeconds 90 → 300（04:18:56，hot reload，0 error）。
+2. ✅ **已完成**：失敗 job 的 timeoutSeconds 上調（mrmime 900→1500、charizard→2400、gengar/greninja/
+   roaringmoon→1200、picturecat→900、rowlet→1200 等）。**注意 celestella 180s / selfheal 60s /
+   gengar watchdog 300s 是 kind=command（零模型呼叫），刻意未動。**
+3. ✅ **已完成**：taskflow-tools 已 `enabled=false`（本輪複驗確認仍在 false，僅殘留表格列印的 1 筆雜訊）。
+4. ⭐ **仍未修 — 需 root**：**drain 5s**。真正要改的是 `/usr/lib/systemd/system/user@.service.d/timeout.conf`
+   （或 `systemctl edit user@1000` 設 TimeoutStopSec=330），**不是** rev10 寫的
+   `/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`（該路徑不存在）。
+   本機 `sudo -n` 需密碼 ⇒ 我無法自行套用。
+5. ⭐ **仍未修 — 需 root**：timesyncd NTP 可達性（DNS storm 復發風險）。
+6. ⭐ **仍未修**：**跨廠 key 實質 = 0**（三把 openai key 全死：429 credit_balance_exhausted / 429 / 401 invalid_api_key；
+   openai-oauth 空殼 alias；openai-codex 未設定）⇒ **fallback 鏈寫了等於沒寫**。
+   這是目前最大的單點故障風險：**上游 MiniMax 一掛就沒有備援**。
+7. ⭐ **仍未修**：celesteela Discord 403（管理員需在 channel 1338836482420510764 給 ptcg bot 勾 View Channel 0x400）。
+   （celesteela 的 cron job 本身 ce=0 正常，403 是投遞層問題。）
+8. ⚠️ **仍未修（低優先）**：移除 `minimax-portal/*` 從 `agents.defaults.modelPolicy.allow`
+   （現有 15 個 allow 項，含 minimax-portal、minimax-portal-cn、minimax-cn）。
+9. ⚠️ **未啟動**：gateway 的 4 項 service config issue 中，Node 版本歸屬與 `Delegate=yes`/`KillMode=mixed`
+   建議由 Linder 跑 `openclaw doctor` 互動式處理。
+
+## 🔧 驗證過的查詢（rev11）
+```bash
+LOG=~/.openclaw/logs/openclaw-$(date +%F).log
+# ① ⭐ provider timeout 現況 + 是否已被改
+python3 -c "
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+for n,p in c['models']['providers'].items(): print(n,'timeoutSeconds=',p.get('timeoutSeconds'))
+"
+# ② ⭐ config 變更軌跡（誰、何時、改了哪些 path、是否 hot reload）
+grep -aE 'config.patch write|config hot reload applied' "$LOG" | cut -c1-300
+# ③ ⭐ 真正跑著的 gateway 由哪個 unit 托管（看 cgroup，不要看 user unit）
+cat /proc/$(pgrep -f 'openclaw/dist/index.js gateway' | head -1)/cgroup
+# ④ ⭐ 某個 TimeoutStopSec 的真正來源
+systemctl show user@1000.service -p TimeoutStopUSec
+ls -la /usr/lib/systemd/system/user@.service.d/
+cat /usr/lib/systemd/system/user@.service.d/timeout.conf
+# ⑤ ⭐ 全隊現況（含 timeout / ce / 最後一輪）
+openclaw cron list --json | python3 -c "
+import json,sys,datetime
+d=json.load(sys.stdin); jobs=d if isinstance(d,list) else d.get('jobs',d.get('entries',[]))
+for j in sorted(jobs,key=lambda j:-( (j.get('state') or {}).get('consecutiveErrors',0) )):
+    st=j.get('state') or {}
+    lr=st.get('lastRunAtMs')
+    print(f\"ce={st.get('consecutiveErrors',0):>2} to={(j.get('payload') or {}).get('timeoutSeconds')} \"
+          f\"last={datetime.datetime.fromtimestamp(lr/1000).strftime('%m-%d %H:%M') if lr else 'never'} \"
+          f\"{(j.get('id') or '')[:8]} {j.get('name')}\")
+"
+# ⑥ error class 分布（別只看 LlmIdleTimeout）
+for p in UND_ERR_SOCKET EAI_AGAIN ECONNRESET LlmIdleTimeoutError; do echo -n "$p: "; grep -ac "$p" "$LOG"; done
+# ⑦ 修復後驗收（把時間窗換成修復時點之後）
+awk '/2026-12-03T20:(1[89]|[2-3][0-9]):/' "$LOG" | grep -ac 'job execution timed out'   # 期望 0
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ❌ 其他 agent（charizard / roaringmoon / mrmime / celesteela / picturecat / greninja / gengar / flaaffy）的 job 屬跨 agent，**需 Linder 授權才動**。
+- ❌ 動 `openclaw.json` 的 plugin / provider / auth 層 = 全機影響，**需 Linder 授權**。
+- ❌ `/etc/systemd/system/`、`/usr/lib/systemd/system/` 需 root ⇒ 本機 `sudo -n` 需密碼，**我無法自行套用**。
+- ⚠️ 改 cron payload 前先備份 `openclaw.json`（`cp ~/.openclaw/openclaw.json /tmp/openclaw.json.bak.$(date +%s)`）。

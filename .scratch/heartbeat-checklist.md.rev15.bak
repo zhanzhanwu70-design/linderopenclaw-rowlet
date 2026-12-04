@@ -1,0 +1,240 @@
+# Heartbeat Checklist — rowlet (rev15, 2026-12-04 06:40 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev15：⛔ **推翻 rev14 的核心論證**（不是推翻結論，是推翻證據）＋確認 timeout 修復仍有效
+
+rev14 的**結論**（兩族 429、上游容量不足、跨產品備援待授權、operator-blocked 項目）
+本輪**全部複驗仍成立**。但 rev14 用來「推翻 rev8」的**證據本身有方法論缺陷**，
+本輪**誠實推翻**。本輪**無 config 改動**，credential 全唯讀。
+
+---
+
+## ✅ 一、timeout 修復持續有效（06:08 → 06:38，**再 30 分鐘**）
+
+窗口 `06:08 → now`，380 筆 log：
+
+| error class | 全日累計 | **04:19–06:08（rev14）** | **06:08–06:38（本輪）** |
+|---|---|---|---|
+| `job execution timed out` | 62 | 0 | **0** |
+| `model-fetch] error` | 172 | 0 | **0** |
+| `UND_ERR_SOCKET` | 110 | 0 | **0** |
+| `EAI_AGAIN` | 98 | 0 | **0** |
+| `ECONNRESET` | 72 | 0 | **0** |
+| `LlmIdleTimeout` | 23 | 0 | **0** |
+| `credit_balance_exhausted` | 21 | 0 | **0** |
+
+⇒ **連續 139 分鐘（04:19→06:38）7 類 error 全 0**。timeout 修復持續有效，無迴歸。
+
+---
+
+## 🔥 二、**rev14 的「推翻 rev8」證據不成立 —— 原因是日誌記錄不對稱**
+
+rev14 的關鍵主張：
+> 「族群 B 發生時，整個 ±180 秒窗口內**只有 1–3 個請求**，且**沒有一個 200**
+> ⇒ 零併發情境下照樣發生 ⇒ 族群 B 不是併發桶造成的」
+
+**這段推理有兩個致命缺陷，本輪以實測推翻：**
+
+### 缺陷 1：`[model-fetch] response` **只記錄非 200**
+本輪實測：
+```bash
+grep -ao '\[model-fetch\][^"]\{0,60\}' ~/.openclaw/logs/openclaw-2026-12-04.log | ...
+# → 全部 status 只有 429 / 502 / 503
+grep -ac '\[model-fetch\] response.*status=200' ~/.openclaw/logs/openclaw-2026-12-04.log
+# → 0
+```
+⇒ **成功（200）的 model request 根本不寫這類 log**。
+rev14 的「±180s 內 0 個 200」是**記錄層的假象**，**不是**「沒有成功請求」的證據。
+同樣地，rev14 的「只有 1–3 個請求」數的是**失敗請求數**，不是**在飛請求數**。
+
+### 缺陷 2：改用「真實活動量」代理，族群 B 發生時系統**明顯是忙的**
+改用會在成功時也記錄的事件（`session controller phase` + `embedded run agent end`）當活動代理：
+
+| slow-429 時間 | elapsedMs | agent | **±180s 內真實活動事件數** |
+|---|---|---|---|
+| 00:02:08 | 227,707 | gengar | **49** |
+| 00:32:39 | 128,010 | charizard | **45** |
+| 00:33:01 | 260,839 | picturecat | **51** |
+| 02:02:25 | 81,674 | mrmime | **36** |
+| 04:32:48 | 103,264 | mrmime | **18** |
+| 05:01:53 | 112,633 | gengar | **36** |
+| 05:02:51 | 111,015 | mrmime | **58** |
+| 05:31:18 | 68,965 | rowlet | **27** |
+| 05:32:57 | 116,843 | mrmime | **29** |
+| 05:32:58 | 94,733 | rowlet | **29** |
+| 06:02:38 | 124,970 | mrmime | **27** |
+| **06:32:02** | **62,328** | mrmime | **20** |
+
+⇒ **rev8 的「零併發」說法確實是錯的**（系統當下有 18–58 個活動事件，絕非零併發）。
+⇒ 但**「族群 B = 純粹上游容量不足、與本機併發無關」也同樣沒有被證明**。
+
+### 缺陷 3：活動量與 slow-429 的相關性其實**很弱**
+5 分鐘桶統計：
+
+| | 平均活動事件數 | n |
+|---|---|---|
+| 有 slow-429 的桶 | **25.8** | 8 |
+| 無 slow-429 的桶 | **21.8** | 69 |
+
+而且存在**高活動但 0 slow-429** 的桶：`01:05` = **83**、`03:00` = **77**、`01:00` = **66**、`00:15` = **58**。
+⇒ **單純併發量無法解釋族群 B**（否則那些桶早該爆）。
+
+### ⭐ 本輪的誠實結論（比 rev8 和 rev14 都更保守）
+**族群 B（`overloaded_error`, 12 次）的機制目前仍無法單憑本機日誌判定。**
+已**排除**：「零併發」（錯，活動量 18–58）。
+已**排除**：「純本機併發量決定」（錯，高活動桶反而 0 slow-429）。
+**仍成立**：它**不是**客戶端 timeout（elapsedMs 是上游排隊等待，不是本機放棄），
+上游 body 自稱 `Token Plan rate limit reached … (2062)`，且與 `providerErrorType=overloaded_error` 1:1 綁定。
+⇒ 仍**指向**帳號/上游容量層，但**「與本機併發完全無關」這句 rev14 說得太絕**，應降級為「尚未證明本機因素」。
+
+---
+
+## 🔥 三、新事件 + rev14 數字修正（06:32:02，族群 B 第 12 次）
+
+rev14 說族群 B 是「11 次、68,965–260,839ms、族群B = overloaded_error 11 筆」。
+本輪：**12 次、62,328–260,839ms、overloaded_error 12 筆**。
+
+| 項目 | rev14 記載 | **本輪實測（修正）** |
+|---|---|---|
+| 族群 B 事件數 | 11 | **12**（新增 06:32:02） |
+| elapsedMs 下限 | 68,965ms | **62,328ms** ← 新事件低於 rev14 宣稱下限 |
+| elapsedMs 上限 | 260,839ms | 260,839ms（不變） |
+| `overloaded_error` | 11 | **12** |
+| `rate_limit_error` | 87 | **87**（不變） |
+| slow+fast 驗算 | 90+11=101 | **90+12=102** ✅ |
+| fingerprint | 未記 | `dcd0a94215c9` = **12**（全 overloaded_error）；`0a5f987247c6` = **86**（全 rate_limit_error） |
+
+**新事件細節（06:32:02）**：
+- provider=`minimax`, model=MiniMax-M3, `elapsedMs=62328`, `requestNumber=1`
+- `providerErrorType=overloaded_error`, `failoverReason=rate_limit`
+- 完整日誌**只有 3 行**：`model-fetch 429 → Model request failed → embedded run agent end`
+  ⇒ **無 failover_decision、無 fallback 嘗試**（與既有慢拒行為一致）
+
+### ⭐⭐⭐ **新發現：cron 把「模型請求失敗」記成 `status=ok`（可觀測性缺口）**
+事件 `bcf270b8 Heartbeat(mrmime)` 06:31 那一輪：
+- 06:31:00 啟動 → 06:32:02 **模型請求失敗**（族群 B）→ 06:32:02 agent_end
+- 但 cron 記錄：`status=ok`、`completionStatus=succeeded`、`delivered=true`、`deliveryStatus=delivered`（2 個 Discord messageId）
+- 該 run session `d447538c-ec3f-4461-8b7e-ec66306988be` 在失敗後**再無任何 model-fetch 活動**
+- `delivery.fallbackUsed=true`
+
+⇒ **該輪的「ok」不代表真的拿到模型輸出**，只代表「排程執行完畢且有東西可送」。
+⇒ ⚠️ **cron 狀態欄位無法用來偵測模型層失敗**；偵測族群 B 只能靠日誌的
+`overloaded_error` / `providerErrorType` / `elapsedMs`，不能靠 `openclaw cron list` 的 Status。
+（`45ccf4e9` 等 4 個 error job 的「error」狀態同理，可能是排程層失敗而非模型層。）
+
+---
+
+## ✅ 四、rev13 待辦複驗（本輪）
+
+| 項目 | 結果 |
+|---|---|
+| allow 清理持久生效 | ✅ allow=7（openai/gpt-5.5、openai/gpt-5.4-mini、minimax/MiniMax-M3、minimax/MiniMax-M2.7、minimax-portal/MiniMax-M3、minimax-portal/MiniMax-M2.7、minimax-portal/MiniMax-M2.7-highspeed）、**死引用 0** |
+| provider timeoutSeconds | ✅ 三家皆 **300**（openai/minimax/minimax-portal） |
+| gateway 健康 | ✅ **user-level** unit `openclaw-gateway.service` active running，PID **3367044**，port 18789 LISTEN，uptime ~5.3h（⚠️ `systemctl is-active openclaw-gateway` 走 system scope 會回 inactive，**那是假警報**，要用 `systemctl --user`） |
+| openai key 餘額 | ❌ 仍 0：`/v1/responses` → **429 credit_balance_exhausted**（key 有效、餘額 0） |
+| ChatGPT-OAuth 備援 | ❌ 仍死（`~/.openclaw/credentials/` 無 chatgpt 憑證檔） |
+| timesyncd clock change | ✅ 仍停在 **13**（無新增）；NTPSynchronized=yes |
+| drain 5s | ❌ `user@1000.service TimeoutStopUSec=5s` → 仍需 root |
+| 磁碟 / 負載 | 83% used（80G free）、load 0.78/0.46/0.50、uptime 53 天 |
+
+### 探測（唯讀）
+- `minimax`（x-api-key）MiniMax-M3 ×3 → **200**（0.66s / 1.05s / 0.61s）
+- `minimax-portal`（Bearer）MiniMax-M3 → **200**（0.63s）
+- 兩者**同一把 key**（sha 前 16 碼 `d161236bc7cd8184`）⇒ **同一配額桶**（rev13 結論不變）
+- ⚠️ 探測 baseUrl 必須是 `https://api.minimax.io/anthropic/v1/messages`；
+  用錯成 `/v1/messages` 會得 **404**（會被誤判成 provider 故障）
+
+---
+
+## 📌 五、cron fleet 現況（06:38）
+
+- **`a72cb46b 每日 Agent × 軟體開發` 06:10 → ✅ ok**（rev14 追蹤的迴歸點已清）
+- 今日已輪到且成功：`ae91b967` ok、`d7b0355b` ok、`13ac4b5a` ok、`bcf270b8` ok、
+  `ffc90b7d` ok、`c29eca0f` ok(suppressed)、`3acd15c2` ok、`6525d155` ok、`46242a4c` ok、
+  `d4cd45bc` ok、`ca222989` ok、`537bd0dd` ok(suppressed)、`29c2d630` ok(suppressed)
+- **剩餘 4 個 `error(Nx)` 仍是 12-03 舊帳**（本輪逐一 `cron runs` 確認 `runAt` 為 12-03）：
+  `08b7c00b`(12-03 06:40)、`58fe15dc`(12-03 07:01)、`45ccf4e9`(12-03 08:00)、`b37129c0`(12-03 10:38)
+  ⇒ 今日輪到時間依序為 **06:40（已到）/ 07:00 / 08:00 / 08:00(+stagger 15m)** ⇒ 仍待今日驗收
+- `7d633ff4 Heartbeat(greninja)` 狀態 `delivery unknown`（rev12 已記，greninja 為刻意 disabled，非故障）
+
+---
+
+## 📌 六、仍未修（依嚴重度，含本輪更新）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | **MiniMax 上游 Token Plan 容量 / 過載**（族群 B 12 次；機制未完全釐清，見 §二） | 🔴 最高 | **Linder（帳號層）** | 事件 11→**12**；elapsed 下限 68,965→**62,328ms**；**機制判定由「已證實純上游」降級為「上游為主、本機因素未排除」** |
+| 2 | **跨產品備援 = 0**（openai 餘額 0；portal 與 api-key 同桶；ChatGPT-OAuth 死） | 🔴 最高 | Linder | 不變；探測再次證實 portal/api-key 同 key 同桶 |
+| 3 | **drain 5s**（`user@1000.service TimeoutStopUSec=5s`） | 🔴 高 | root | 不變。`systemctl edit user@1000` 設 `TimeoutStopSec=330`（doctor 建議路徑仍是錯的） |
+| 4 | **timesyncd NTP 出站不穩**（UDP 123 timeout）⇒ 復發時 DNS storm | 🟠 中高 | root | 不變（clock change 停在 13） |
+| 5 | gateway 4 項 service config issue | 🟡 中低 | Linder | 不變 |
+| 6 | `openai-codex` provider 缺憑證 | 🟢 低 | Linder | 不變 |
+| 7 | **cron `status=ok` 無法反映模型層失敗** | 🟡 中 | — | **新增**：監控不可依賴 cron Status 欄位 |
+| 8 | provider `timeoutSeconds=300` 對族群 B 貼邊 | 🟢 低（已降級） | — | **降級**：實測最大 261s；且 elapsedMs 是上游排隊，非本機 timeout，**加 timeout 無用**（rev14 §4.4 的理由站不住） |
+
+---
+
+## 🔧 七、本輪驗證過的查詢
+
+```bash
+# ① ⭐⭐⭐ 429 二分 + fingerprint（用 Python，不要用 awk 做字串比較）
+python3 - <<'PY'
+import json,re,collections
+LOG='/home/amr/.openclaw/logs/openclaw-2026-12-04.log'
+fast=collections.Counter(); slow=collections.Counter()
+for l in open(LOG,errors='ignore'):
+    if 'status=429' not in l: continue
+    try: d=json.loads(l)
+    except: continue
+    m=str(d.get('message',''))
+    mm=re.search(r'status=429 elapsedMs=(\d+)',m)
+    if not mm: continue
+    a=re.search(r'sessionKey="agent:([a-z]+)',m)
+    (slow if int(mm.group(1))>=30000 else fast)[a.group(1) if a else '?']+=1
+print("FAST",sum(fast.values()),dict(fast)); print("SLOW",sum(slow.values()),dict(slow))
+PY
+# → FAST 90 / SLOW 12
+
+# ② ⭐⭐⭐ ⭐ 本輪關鍵：證明 [model-fetch] 只記非 200（rev14 論證的破口）
+grep -ac '\[model-fetch\] response.*status=200' ~/.openclaw/logs/openclaw-2026-12-04.log
+# → 0  ⇒ 成功根本不進這類 log
+
+# ③ ⭐⭐⭐ 真實活動量代理（族群 B 發生時系統有 18–58 活動事件，非「1–3」）
+#    用 'session controller phase' / 'embedded run agent end' 當代理（成功也會記）
+
+# ④ ⭐⭐ 5 分鐘桶相關性（有 slow429 25.8 vs 無 21.8；高活動桶 01:05=83 反而 0 slow429）
+
+# ⑤ ⭐⭐ fingerprint 1:1 對應
+grep -ao 'rawErrorFingerprint":"sha256:[a-f0-9]*"' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+# → 86 = 0a5f987247c6 (rate_limit_error) / 12 = dcd0a94215c9 (overloaded_error)
+
+# ⑥ ⭐⭐ cron 狀態 vs 模型失敗（可觀測性缺口）
+openclaw cron runs bcf270b8-b49b-407b-9bfe-b893e008f3b4 --limit 1
+# → status=ok 但日誌顯示該 run 模型請求失敗
+
+# ⑦ ⭐⭐ 正確探測 baseUrl（用錯會得 404）
+curl -s -m 30 -w 'HTTP=%{http_code}\n' https://api.minimax.io/anthropic/v1/messages \
+  -H "x-api-key: $KEY" -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
+  -d '{"model":"MiniMax-M3","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}'
+
+# ⑧ ⭐ gateway 健康（要用 --user，system scope 是假警報）
+systemctl --user is-active openclaw-gateway; systemctl --user show openclaw-gateway -p MainPID --value
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ `agents.defaults.modelPolicy.allow` = 全機共用但純顯示層。
+- ❌ **plugins / provider / auth 層不可自行改**。本輪**未做任何 config 改動**，credential 全唯讀。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ 升級 MiniMax Token Plan / 充值 OpenAI ＝ 帳號/計費層 ⇒ **需 Linder 親自處理**。
+
+## 📌 下一步（下一輪）
+1. 追蹤族群 B 第 13–15 次事件的 `elapsedMs` 下限是否繼續下探（<60s？⇒ 族群 B/族群 A 分界線要重畫）。
+2. 驗收 `08b7c00b`(06:40)、`58fe15dc`(07:00)、`45ccf4e9`(08:00)、`b37129c0`(08:00) 今日狀態。
+3. 嘗試用 `requestNumber` + `dispatcher`（new/reused）交叉驗證族群 B 是否與連線層相關（12 次中 dispatcher=new 9 / reused 3？）。
+4. 監控是否出現 `providerErrorType` 第三值。

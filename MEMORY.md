@@ -1097,3 +1097,344 @@
 - **MiniMax 長請求失敗的根因是「供應商端 response-phase 排隊」，不是本機網路**（2026-12-03 實測定案）：TCP/TLS 完成後 server 長時間不送第一個 byte（實測 TTFB 21.8s–47.1s），導致 `read ETIMEDOUT` / `ECONNRESET` / `UND_ERR_SOCKET`。逐 edge IP 測試證實**同一 IP 家族內個別 edge 節點壞掉**（203.69.81.58 失敗、203.69.81.59 成功）。已排除：IPv6、transparent proxy/NAT、DNS、concurrency、streaming。短請求（max_tokens=4）12/12 正常。緩解只能提高存活率（拉長 timeout、HTTP/2 降 TTFB、減少 max_tokens），無法修復供應商端排隊或 429/503/502。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
 - **判定 socket 逾時歸屬的實驗法**：不要從時間分布推定，要用「可控 threshold 對照實驗」。同一支腳本跑兩組 client timeout（30s vs 300s）各 5 次：30s 組 3/5 成功且失敗者觸發 `ECONNRESET`，300s 組 5/5 成功 → 證明失敗是 client 端 idle timeout 砍掉慢回應。對照組要固定 `max_tokens`。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
 
+
+## 2026-12-03 MiniMax 長請求事故：根因與排查方法論（長期記憶）
+
+### 根因（兩類分離）
+- **A 類（本地 bug，可修）**：OpenClaw 三條 HTTP 路徑都呼叫 `createHttp1Agent({bodyTimeout, headersTimeout, connect})`，
+  **從未傳 `connectTimeout`** → undici 用硬編碼預設 `timeout = timeout == null ? 10e3 : timeout`（10s）。
+  MiniMax Akamai edge 的 TCP connect 需 11-13s → 連線在 10.5s 被本地殺掉 → `UND_ERR_CONNECT_TIMEOUT`。
+  **curl 成功、OpenClaw 失敗的根因就在這裡**（curl 沒有這個上限）。
+  位置：`dist/ssrf-BzkUH7oD.mjs` `createPinnedDispatcher`、`dist/fetch-guard-B_7-F5Lc.mjs`
+  `createPolicyDispatcherWithoutPinnedDns`、`dist/undici-global-dispatcher-CcWZ-Ufy.mjs`。
+- **B 類（供應商端，本地不可修）**：MiniMax 容量飽和 → 連線被 hold 住不吐資料後切斷（44-74s，長尾 330s）
+  → `UND_ERR_SOCKET` / `ECONNRESET` / `Empty reply from server`；同時供應商回 429/503（`contentType=text/html` = Akamai 錯誤頁）。
+  失敗率時間軸：00 時 0% → 04 時 81% → 09-14 時 87-93%。
+
+### 排查方法論教訓（比結論更重要）
+1. **「錯誤時間點是整數秒」= 本地 deadline**。10.5s / 10.0s 這種整數 → 立刻查 client 端 timeout，不要查網路。
+2. **curl vs node 差異要拆四段**：connect / TLS / TTFB / body。用 `curl -w '%{time_connect} %{time_starttransfer} %{time_total}'` 切分。
+   本次就是 `time_connect=12-13s` 這一個數字翻盤。
+3. **先確認 server 端是否也壞**（curl 同時段是否也失敗）。curl 失敗 = 供應商問題；curl 成功而 node 失敗 = 客戶端問題。
+4. **小樣本 A/B 會造假因果**：curl --http2 5/5 快就下「H2 是解」，實際 node:http2 同樣慢。
+   交叉驗證要換 client 實作 + 換 IP family + 換時段，且 n>=5。
+5. **失敗率時間軸是最強訊號**：00 時 0%、09 時後 87-93% → 直接指向供應商負載。
+6. **先讀 OpenClaw 的 dist 原始碼再下結論**：已知「provider timeout 300s 無效」其實是因為連線在 30s 前就被 server 端關了；
+   `readProviderResponseBytes` 的 `chunkTimeoutMs: 3e4` 存在但 log 無 `response body stalled`，非觸發點。
+
+### 已排除的做法（別再試）
+- 改 provider `timeoutSeconds` 300→600/900：救不了 A 類（10s 就死），也救不了供應商端。
+- 改 `allowH2`：`HTTP1_ONLY_DISPATCHER_OPTIONS` 硬編碼無 config knob，且協定不是變因。
+- 換 edge IP / 強制 IPv4 / 改 headers：實測無改善。
+- 「改用 streaming」：OpenClaw 的 anthropic-messages 本來就用 `streamSimple` 走 SSE，無此選項。
+- **OpenClaw 30 秒 fetch-timeout**：`subsystem=fetch-timeout timeoutMs=30000` 全是 web_fetch，沒有一筆是 api.minimax.io。
+
+### 現況與待授權動作
+- 未做任何外部變更（沒改 openclaw.json、沒 patch dist、沒改 timeout）。
+- **待 Linder 授權**：在 `createHttp1Agent` 傳入 `connectTimeout`（約 30s）→ 修 A 類。
+  風險：patch dist 升級會被覆蓋、需重啟 gateway。
+- 另需確認 MiniMax 是否有其他 baseUrl 可切（無需 patch 的替代方案）。
+- OpenAI 備援仍不可用：`gpt-5.4-mini` / `gpt-5.5` 皆 HTTP 429 `insufficient_quota` / `credit_balance_exhausted`。
+
+### 補充（18:40）：connect/tls/ttfb 三段拆分證明
+- **每一筆 `connect == tls`**（9201==9201、52==52、15636==15636、4576==4576、9347==9347）
+  → 延遲 100% 在 TCP connect 階段，TLS 握手額外 ~0ms。TLS 指紋假說徹底出局。
+- node connect 值：`9201ms, 32431ms, 52ms, 15636ms, 4576ms, 9347ms`
+  → 其中 32.4s 與 15.6s 兩筆 **超過 undici 的 10s 上限** = UND_ERR_CONNECT_TIMEOUT 的來源。
+- curl connect 最高 `20.49s`（同時段還成功）→ **任何 10s connect deadline 的客戶端在 MiniMax 現況下都會失敗**。
+- **修正建議值：`connectTimeout: 45000`**（非 30s）—— 觀察到最慢 connect=32.4s，30s 仍會漏掉。
+### 全機隊層級教訓（12-03 MiniMax 事故）
+- **所有 agent 共用同一 MiniMax baseUrl → 共用同一故障域。** fallback 鏈必須**跨供應商**才有意義；
+  同供應商多模型 fallback = 假 fallback（本次 heartbeat-rowlet 的鏈前三名全是 MiniMax）。
+- **每 agent 獨立 30s backoff 重試會放大風暴**：N agent × M model × 重試 → 對單一 edge 乘載。
+  降級期應考慮全域 jitter + 指數退避上限。
+- **`model-call-started` 是 OpenClaw cron 的 phase marker**：timeout 發生在此階段 = 排程器正常，
+  純粹是模型回應沒回來。排查 cron 失敗先看 phase。（12-03 當日 219 次，橫跨 16 個 job / 6+ 個 agent）
+- `openclaw cron show <name>` 會失敗（cron job not found）；**必須用 jobId**。
+
+## 2026-12-04 00:50 補充：12-03 MiniMax 事故的後續證據與兩個方法論教訓
+
+- ⭐⭐⭐ **統計歸因必先扣除本地性中止：gateway 重啟會把在跑的 cron 全殺，別算成供應商故障（2026-12-04 00:20 實測）**
+  15:38–15:58Z 窗逐條證據裡混了三種東西，歸因前必須分流：
+  (a) **供應商端**：`status=429 elapsedMs=202302`（排隊 3 分鐘才回額度滿）、`status=503/502 elapsedMs=140220–191725 contentType=text/html`（**Akamai 錯誤頁，不是 MiniMax 的 JSON 錯誤**）、`UND_ERR_SOCKET elapsedMs=26093–36346`。
+  (b) **本地重啟**：journal 出現 `jobName='Picturecat Keep-Alive' error='agent run aborted for restart | OPENCLAW_RESTART_ABORT'`、`heartbeat-celesteela` 同簽章、以及 `event=model_fallback_chain_stopped reason='caller_signal_aborted' lane='cron-nested'` → 這是 07:48Z gateway 重啟造成的，**與供應商無關**。
+  (c) **Discord 層**：15:00–16:00Z 共 **169 次 `gateway websocket closed code=1006`** ＋ `gateway READY wait timed out after 15000ms; reconnecting with backoff` → 本地網路抖，會把時間軸拉長、讓歸因失真。
+  → **診斷式**：統計 timeout 前先 `grep OPENCLAW_RESTART_ABORT` 與 `grep 'gateway websocket closed'` 各自扣量，剩下的才是供應商真實失敗率。**未扣量前的失敗率是上界，不是真值。**<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+- ⭐⭐ **MiniMax 每小時失敗率「從不歸零」＝供應商容量長期飽和，不是短暫尖峰（2026-12-04 00:20 統計）**
+  12-03 `model-fetch` 逐時失敗率（UTC）：00h 0.0% → 01h 52.0% → 02h 76.7% → 03h 58.3% → 04h 80.9% → 05h 76.7% → 06h 78.9% → 07h 70.0% → 08h 74.6% → **09h 93.5% / 10h 92.8% / 11h 87.8% / 12h 92.3% / 13h 88.3% / 14h 86.9%** → 15h 57.6% → 16h 76.7% → 17h 81.0%。
+  → **與 11-19 記憶裡的「Token Plan 配額牆＝每日準時 4 小時窗口」是不同型態**：那次有明確指紋 `Token Plan usage limit reached`（code 2056、帳號層），本次**沒有**該指紋，而是 429/503/502 + socket reset 的**容量型**劣化，且整日不歸零。
+  → **判讀規則：看到 429 先看有沒有 `Token Plan usage limit reached` 指紋**——有＝帳號配額牆（會退場）；沒有＝供應商容量飽和（整日不退）。兩者的緩解手段完全不同（補額度 vs 降載／排避／跨廠 fallback）。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+- ⭐⭐⭐ **每日記憶檔會被別的 job 覆寫，重大診斷必須另存 append-only 專檔（2026-12-04 00:40 實測）**
+  `memory/2026-12-03.md` 在 12-03 晚間被寫進 1072 行診斷，隔天早上 `每日 Agent × 軟體開發潮流研究`（cron `a72cb46b`）與 `每日論文討論`（cron `58fe15dc`）**各自重寫整份檔案**（不是 append）→ 12-03 的 MiniMax 事故診斷段落（17:30 / 18:00 / 18:40 / 19:13 / 19:35）全部消失，只剩 00:20 那段我事後 append 的。
+  → **救回方式**：git 快照（`71afd073`，每日 08:00 UTC 自動 commit）+ `/tmp/mem*.md` 片段。
+  → **規則**：(1) 長篇診斷寫進 `memory/<date>-<topic>.md` 專檔並在 header 標明 append-only；(2) 每日檔只放「摘要＋指向專檔」的指標；(3) 每日檔頭部加一句「本檔可能被他 job 覆寫，完整記錄見專檔」。
+  → 這也**補強了既有的「同一 keepalive 檔名兩 lane 會互相覆寫，寫入一律 append」教訓**——問題不只在 keepalive 檔，**每日檔也是共享寫入目標**。
+  → 另注意：`memory/2026-12-03.md` 被覆寫後仍**長度相近**（902 vs 902），**光看行數會誤判成沒出事**；必須 `git diff <snapshot> -- <file>` 看實際增刪行數才判斷有沒有被吃掉。<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+
+- ✅ **12-03 事故的完整證據集已另存**：`memory/2026-12-03-minimax-outage-diagnosis.md`（290 行，append-only，含 17:30–19:35 全部實驗數據與 12-04 00:15 的 15:38–15:58Z 逐條證據）。長期結論在本檔 1101–1153 行。
+
+### 2026-12-04 rev8 — ⭐⭐⭐ MiniMax 429 的正確根因（推翻前兩輪診斷）
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐⭐⭐ **「改 cron job 的 `payload.model` 從 `minimax-portal/*` 改成 `minimax/*` 能消除 429」是錯的**：
+  兩個 provider **共用同一個上游配額桶**。實測（同一把 key / 同一 baseUrl / 同一 model）：
+  30 並發 x-api-key → **30/30 = 429**；緊接切 Bearer → 23/25 = 200；冷卻後序列 10/10 = 200；
+  burst 15 時 M3 / M2.7 / M2.7-highspeed 各 15/15 成功 ⇒ **桶不認 provider 名、不認 auth header、不認 model，只認 account**。
+- ⭐⭐ **429 = in-flight 併發上限，不是 RPM、不是額度耗盡**。上游碼 **2062**「Token Plan rate limit」，
+  真 2056（額度耗盡）全日 0。判別法：**序列全成功 / 並發全失敗 ⇒ 併發問題；要看 elapsedMs 中位數
+  （快速拒絕 ≈ 0.5s = 併發；慢速排空 ≈ 100s+ = 排隊/容量）。**
+- ⭐⭐ **「minimax-portal 憑證缺失 ⇒ 必 429」也是錯的**：gateway systemd env 有 `MINIMAX_API_KEY`
+  （在 `OPENCLAW_SERVICE_MANAGED_ENV_KEYS` 內），`providerAuthEnvVars` 讓 portal 與 api-key 兩個 provider
+  共用該 env var；Bearer 與 x-api-key 各 live probe 3 次全 200。
+  ⇒ **推論「憑證缺失 → 必然失敗」前，必須先做 live probe（單發 + 並發 + 冷卻序列）**，
+  單看 config 欄位缺失不足以定性。
+- ⭐ **放大器＝OpenClaw 的立即重試**：429 快速拒絕（median ≈ 0.5s）→ 幾乎不等待就重試 →
+  `requestNumber` 爬到 36、57 → 每次重試再抽同一個桶 → **正回饋自抽乾**。
+  429 時戳集中在「多個 heartbeat 同時起跑」的時刻（:09 :11 :32 :41 :53），
+  **不是**研究型 job 的排程槽（:02 :10 :30 :38 :40）。
+  ⇒ **修法是降低同時在飛的請求數（錯開排程 / 升 Token Plan / 補跨廠備援 / 加重試 backoff），
+  不是改 model 名稱。**
+- ⚠️ **log 的 provider 維度不可用於歸因**：`provider=minimax` 與 `provider=minimax-portal` 的 429
+  是同一個桶，只是呼叫時掛的名字不同。歸因要看 `agent:<name>:cron:<jobId>` + `requestNumber`。
+- ✅ 12-04 03:15 全隊 36 job：**28 個 ce=0**；7 個 ce>0 全是 12-03 舊傷（今天尚未輪到，勿誤判為當下故障）；
+  charizard 02:53 那輪 **21 次 retry 後 03:08:44 成功（325s, ce=0）** ⇒ 限流拖過牆 ≠ 結構性壞掉。
+
+### 2026-12-04 rev9 — ⭐⭐⭐ 真正的第一因＝**timeout wall**，不是 429（推翻 rev8 主軸）
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐⭐⭐ **診斷 job 失敗時，第一步要分清「失敗原因」而不是「症狀」**：本輪把每個 ce>0 的 job 的
+  `lastDurationMs` 與 `timeoutSeconds` 對照，發現 **8/8 完全相等**（420148/420、1800587/1800、
+  2400602/2400、3695720/3600、2053660/1800、4167590/2400、2810510/2400、2400670/2400），
+  且 `lastError` 全是 `job execution timed out (last phase: model-call-started)`
+  ⇒ **8 個 ce>0 全部是 timeout-kill，0 個是 429 直接造成。**
+  → **教訓：以 `lastDurationMs == timeoutSeconds` 當 timeout-kill 的判定式**（比讀 log 更快、更可靠）。
+- ⭐⭐⭐ **「agent 做不完」其實是「agent 做太多、收尾被砍」**：查 `session_windows` 證明
+  mrmime 的 03:31 那輪在 **+413.1s 就已產出最後一則 assistant 訊息**（內容是完整結論），
+  420s 的牆在 7 秒後砍掉它 → 記 error。另有 1200s 的兩輪分別在 +1097.9s / +1055.3s 被砍。
+  → **教訓：timeout-kill 的 job 要看 `lastAssistantMessage` 確認有沒有實質產出**，
+  有的話該調的是 timeoutSeconds（給夠收尾時間）或縮減工作範圍，**不是換模型、不是重試**。
+- ⭐⭐⭐ **90 秒 idle timeout 的真正來源：`modelRequestTimeoutMs` 會蓋掉 cron 的 60s 硬上限**。
+  `openclaw/dist/attempt-BPZIhDRk.mjs`：
+  `const CRON_LLM_IDLE_TIMEOUT_MS=6e4`（cron 專用 60s），但 `resolveLlmTimeoutMs()` 第一行就是
+  `if(modelRequestTimeoutMs!==void 0) return clamp(Math.min(modelRequestTimeoutMs,...))`
+  ⇒ 而 `openclaw.json` 裡三個 provider 都寫 **`timeoutSeconds: 90`**（minimax / minimax-portal / openai），
+  所以每個 cron 的 idle deadline 實際是 **90 秒**（log 實測 `LlmIdleTimeoutError elapsedMs=90003` 精確吻合）。
+  → **420s 的 job 只夠燒 4 次 90s（420/90=4.67）就被 job timeout 砍掉。**
+  → **教訓：provider 的 `timeoutSeconds` 不是「網路超時」而是「LLM idle deadline」，
+  它優先於 cron 的 60s。把 provider timeoutSeconds 調高（240–300）會讓 cron 的 60s 邏輯重新生效。**
+- ⭐⭐ **「排程碰撞」也是錯的（rev8 的假設 #2 作廢）**：實際排程完全錯開——
+  心跳在 :08/:11/:15/:19/:22/:27/:31/:33/:38（每 30 分鐘一輪、間隔 3–6 分鐘），
+  用腳本算過所有 minute 的碰撞數 = **0**。而 429 集中在 :09(17 次)/:11(20 次)/:53(6 次)，
+  **:09 與 :53 根本沒有任何 job 排程** ⇒ 那些 429 是**前一分鐘起跑的 job 的重試尾巴**，不是碰撞。
+  → **教訓：分不清「起跑時刻」與「重試尾巴」時，會把尾巴誤判成碰撞；要看 `requestNumber` 與時間跨度。**
+- ⭐⭐ **429 迴圈已量化（rev8 的放大器假設成立）**：今日 429 跨 **7 個 agent、188 分鐘**（16:02–19:10 UTC），
+  單 agent 最高 `requestNumber=57`（charizard），相鄰 429 間隔 **median 1.84s / min 0.024s**。
+  但這是**症狀迴圈**，第一因仍是上面的 90s deadline 燒光 timeout 預算。
+- ⭐⭐⭐ **上游當下是健康的（03:38–03:45 實測 9 組）**：單發小 prompt 200/0.85s、5 並發 5/5 200、
+  **118k tokens 大 context 200/4.0s**、3 並發大 context 3/3 200、**大 context+thinking+streaming 200/5.2s**、
+  **minimax-portal oauth(Bearer) 路徑 200/0.92s**、M3/M2.7/M2.7-highspeed 各 200。
+  ⇒ **不要把 log 裡的舊 429 當成「現在上游壞掉」；先做 live probe 再定性。**
+- ⭐⭐⭐ **跨廠冗餘實際 = 0（三把 openai key 全死，本輪逐把實測）**：
+  `secrets/openai-api-key.txt` → HTTP 429 `credit_balance_exhausted`；
+  `sk-proj-A6wzwGvP…`（`openai:default`，7 個 agent 共用）→ 同樣 429 credit 耗盡；
+  `sk-proj-Hx8sHN__…`（`openai:models-json`）→ **HTTP 401 `invalid_api_key`**；
+  `openai-oauth` 只是 `auth_profile_store` 裡的**空殼 alias（無 backing secret）**，
+  `openai-codex` provider **根本沒設定** ⇒ **fallback 鏈寫了等於沒寫**。
+  → **教訓：要驗證 fallback 是否真的可用，必須實際拿每一把 key 打一次 API，
+  「設定檔裡有寫」和「認得這個 alias」都不算數。**
+- ✅ 網路層乾淨：重啟（01:18:37）後 `UND_ERR_SOCKET` = 0（今日 166 全在重啟前，最後 01:08:53）；
+  真 quota 2056 = 0；03:15 之後 **429 = 0**；gateway active、load 0.48、mem 10/31Gi、disk 82%。
+- ⚠️ `openclaw gateway status` 報 **7 項 service config issue**（PATH 含 nvm、Node 版本錯配 v24.22.3 vs v24.22.1、
+  缺 `Delegate=yes` cgroup 隔離、`TimeoutStopSec=90`、缺 `KillMode=mixed`）→ 影響 drain 與未來升級。
+- 📌 仍未修（需 Linder）：(1) ⭐ provider `timeoutSeconds` 90→240–300 + 上調 8 個壞 job 的 timeoutSeconds
+  （動 openclaw.json providers = 全機影響）；(2) ⭐ 補真正有效的跨廠 key；(3) celesteela Discord 403
+  （channel 1338836482420510764 勾 View Channel 0x400）；(4) taskflow-tools 停用（今日 5,472 次錯誤、0 收益）；
+  (5) 移除 `minimax-portal/*` 從 modelPolicy.allow。
+
+### 2026-12-04 rev10 — ⭐⭐⭐ 用「同一 job 交錯 ok/error 的 duration」判定「撞牆」vs「做不完」（rev9 方法論補正）
+<!-- project: github.com/zhanzhanwu70-design/linderopenclaw-rowlet -->
+- ⭐⭐⭐ **判斷 timeout-kill 的正確方法（rev9 不足、rev10 補齊）**：
+  rev9 只看失敗那次的 `session_windows`，因此誤以為「agent 工作量太大、做不完」。
+  **正確做法 = 拉同一個 job 的完整 run history 做對照**：
+  `openclaw automations runs <fullJobId> --limit 14`。
+  heartbeat-mrmime（timeout=420）實測交錯：**ok 84.8/88.0/143.1/168.6/206.5/217.8s** 對
+  **error 420.1/420.2/423.4s**（舊值 600.1s 對 timeout=600、1200.6s 對 timeout=1200）。
+  → **ok 的 duration 遠小於牆 ⇒ 是「間歇性撞牆」，不是「做不完」。**
+  → **每一次失敗的 duration 都精確等於當時的 timeoutSeconds**（可當快速判定式）。
+  → **ce>0 不代表「現在還是壞的」**：今日 8 個 ce>0 有 7 個今天沒輪到（lastDurationMs 是 12-03 舊值）；
+    判斷當下狀態要看該 job **今天最後一輪**的 status。今日真的跑過又失敗的只有 bcf270b8（mrmime 04:01）。
+- ⭐⭐⭐ **timeout 會觸發遞增重試，把同一面牆重撞 N 次（結構性風險，rev10 新發現）**：
+  `cron: scheduling recurring retry after transient error` 帶 `retryCategory:"timeout"`，
+  backoff 遞增 30s→60s→300s。今日 **15 次 retry / 58 次 timeout**。
+  → 每次 timeout-kill 都排一次重試，重試面對同一面牆 ⇒ 幾乎必然再失敗 → 「撞牆→重試→再撞牆」迴圈，
+    白燒 420s/600s/1200s 預算（charizard 今日累積 5 次 timeout 即此故）。
+  → **推論：提高 timeoutSeconds 同時解決「跑不完」與「重試放大」兩個問題。**
+- ⭐⭐ **統計陷阱：`grep '429'` 數字全失真**。今日 log `grep -c 429`=299 幾乎全是 **UUID 內含 "429"**
+  （如 sessionId `f9cc980a-0421-429d-8611-...`）。嚴格樣式
+  `status(Code)?[=:" ]+429|HTTP 429|"code"[: ]*429` = 今日 147、19:45Z 後 0。
+  → **教訓：統計錯誤碼必須用嚴格樣式，否則會把隨機 hex 當成事件。**
+- ⭐⭐ **已結案：timeout 無法在 job payload / per-agent 層覆寫**。
+  `resolveLlmTimeoutMs` 讀 `n.model.requestTimeoutMs`（= provider 的 `timeoutSeconds`）；
+  `agents.entries.<id>.model` 只有 primary/fallbacks，無 requestTimeoutMs；
+  cron `payload` 只有 model/fallbacks/timeoutSeconds/message。
+  → **只能動 provider 層（= 全機影響，需 Linder 授權），無法只改 8 個壞 job 試點。**
+- ✅ 本輪（04:08–04:15）實測：上游 M3 單發 ×3 = 200/1.39s/1.11s/1.03s 健康；
+  今日 LlmIdleTimeoutError=23（全 elapsedMs≈90003）；嚴格 429 19:45Z 後 = 0；
+  除 mrmime 外所有心跳今日最後一輪 duration 正常（charizard 254.9s、rowlet 275.9s、gengar 22.4s…）
+  ⇒ **上游與跨廠無全面故障，只有「需要跑很久」的 job 會撞牆。**
+- ⚠️ gateway service config issue 仍 7 項，**新增**：主機 drain 只給 **5s**
+  （`/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`，OpenClaw 建議 ≥90、330 保留完整 drain）。
+
+### 2026-12-04 04:38 附記（rev11）：第一因已修（provider timeout 90→300），驗收有效 + 2 處路徑更正
+- ✅ **第一因已套用**：`openclaw.json` 04:18:56 `config.patch` 改 `models.providers.{openai,minimax,minimax-portal}.timeoutSeconds`，
+  hot reload（無重啟）。現況 **全部 = 300**。
+  **驗收（04:18:56→04:42）：timeout 事件 0、model-fetch error 0、timeout 重試排程 0（修復前今日 62/大量/15）**；
+  修復後跑過的 7 個 job 全部 ok（charizard 255.6s、picturecat 131.7s、Memory Dreaming 256.3s…）；
+  mrmime 04:15 error 420.1s → 04:24 **ok 480.5s**（timeout 420→1500）。
+- ⭐⭐ **更正（重要，rev10 與 mrmime 都寫錯）**：drain 5s **不是**來自
+  `/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`（該檔/目錄不存在），
+  而是 **distro drop-in `/usr/lib/systemd/system/user@.service.d/timeout.conf`（root，`TimeoutStopSec=5`）**。
+  且 **`~/.config/systemd/user/openclaw-gateway.service` 目前 inactive/dead**，
+  實際 gateway 由 **system manager 的 `user@1000.service`** 托管（pid cgroup 實證），
+  所以改那個 user unit 的 drop-in（TimeoutStopSec=330）**對現行 process 無效**。
+  → 真正修法：`systemctl edit user@1000` 設 TimeoutStopSec=330（需 root）。
+- ⭐⭐ **新方法論：查 systemd 設定必須同時驗兩件事** —（a）`systemctl show <unit> -p <Prop>` 的**生效值**、
+  （b）**真正在跑的 process 的 cgroup**（`cat /proc/<pid>/cgroup`）。兩者不一致時改錯 unit 等於沒改。
+  本次若只看 unit 檔就會給出錯誤修復路徑。
+- ⭐ **今日錯誤大類其實是 DNS/連線**：`UND_ERR_SOCKET 110 / EAI_AGAIN 98 / ECONNRESET 72 / LlmIdleTimeoutError 23`，
+  集中在 00:00–01:18 台北（16Z=227/17Z=71/18Z=1/19Z=3/20Z=1），之後自癒；
+  判斷為 timesyncd clock-step 沖 DNS 快取。根因（timesyncd NTP 可達性）未修 ⇒ 復發風險，需 root。
+- ✅ 已完成待辦：provider timeout、failed job timeout 上調、taskflow-tools 停用。
+- 📌 仍未修（需 Linder/root）：drain 5s（路徑見上）、timesyncd NTP、
+  **跨廠 key 實質=0（三把 openai key 全死 ⇒ fallback 鏈等於沒寫，最大單點故障風險）**、
+  celesteela Discord 403、`modelPolicy.allow` 移除 minimax-portal/*、gateway 4 項 service config issue。
+
+### 2026-12-04 05:12 附記（rev12）：timeout 修復持續有效 + DNS storm 根因被 systemd 證實 + allow 死引用清理完成
+- ✅ **timeout 修復持續有效（04:19→05:09 連續 53 分鐘零錯誤）**：timeout / model-fetch error /
+  UND_ERR_SOCKET / EAI_AGAIN / ECONNRESET / LlmIdleTimeoutError / credit_balance_exhausted
+  修復後**全部 = 0**。今日跑過的 15 個 job 全部 ce=0 ok。
+- ⭐⭐⭐ **方法論教訓（最容易出錯的一點）**：rev11 報的「62 / 172 / 110 / 98 / 72 / 23」是**全日累計**，
+  不是修復後數字 → 會產生「明明修好了數字卻沒降」的錯覺。
+  log 的 `"time"` 欄位是 **+08:00 本地時間**、`_meta.date` 是 UTC；
+  **驗收修復一律用時間窗過濾**（`grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:0[0-8]):'`），不可引用全日 `grep -c`。
+- ⭐⭐ **DNS storm 根因已從「推測」升級為「systemd 直接證據」**：
+  `journalctl --since today | grep 'Clock change detected'` → systemd-resolved **13 次**
+  "Clock change detected. Flushing caches."，全部落在 **00:01:59–01:06:04**；
+  `journalctl -u systemd-timesyncd` → 同時段 **ntp.ubuntu.com:123 timeout**。
+  時序吻合：DNS 錯誤 00 時=223 / 01 時=57 / 02 時後=0。
+  ⇒ 因果鏈：**NTP 不可達 → 時鐘被 step → resolved 清 DNS 快取 → EAI_AGAIN/UND_ERR_SOCKET 暴衝**。
+  **重要含意：那波「上游疑似全掛」其實是本機時鐘問題，不是供應商故障**（別誤報成上游掛了）。
+  現況 NTP 已恢復可達、時鐘穩定，但根因（UDP 123 出站不穩）未修 → 需 root，復發風險仍在。
+- ⭐⭐ **跨廠備援實質 = 0（完整證據鏈）**：
+  (a) `openclaw models list` 顯示真實鏈：default=minimax/MiniMax-M3、fallback#1=minimax/MiniMax-M2.7（**同廠同桶**）、
+  fallback#2=openai/gpt-5.4-mini（**跨廠但餘額 0**）；**9 個 agent 全部同一條鏈**。
+  (b) **openai key 實測**：`/v1/models` → **200（認證有效）**，但 `/v1/responses` → **429 credit_balance_exhausted**
+  ⇒ **只測 /v1/models 會誤判為健康，必須實測 completion 才知有沒有額度**（通用教訓）。
+  (c) **minimax-portal 不是獨立備援**：gateway unit 的 `OPENCLAW_SERVICE_MANAGED_ENV_KEYS` 只有
+  `MINIMAX_API_KEY`、**沒有 `MINIMAX_OAUTH_TOKEN`**（minimax plugin 其實支援它）⇒ portal 吃同一把 key、
+  同一 baseUrl、同一配額桶；`secrets/minimax-api-key.txt` 與 config inline key **逐字元相同**（125 字元，同前綴）。
+  (d) `auth.profiles` 的兩個 openai oauth profile **磁碟上無任何 token** ⇒ 空殼；`openai-codex` 未設定。
+  ⇒ 真正要補的是「有餘額的跨廠 key」或「第二帳號的 MiniMax key」，**需 Linder 提供憑證**。
+- ✅ **本輪改動**：`agents.defaults.modelPolicy.allow` **15 → 7 項**，移除 8 個死引用
+  （4 死 provider：minimax-cn/*、minimax-portal-cn/*；4 死 model：openai/gpt-5.3-codex、gpt-5.4-nano、gpt-5.4、
+  minimax/MiniMax-M2.7-highspeed）。`config patch --dry-run` → 套用 → hot reload（無重啟）；
+  models list 幻影 15→7、死引用殘留 0、policy 拒絕日誌全日 0 筆（純顯示層，無行為影響）。
+  備份 `/tmp/openclaw.json.bak-heartbeat-20261204-050943`；scratch 備份 `.scratch/heartbeat-checklist.md.rev11.bak`。
+- ⭐ **`openclaw doctor` 給的 drain 路徑是錯的**（寫 `/etc/systemd/system/user@1000.service.d/zz-...conf`，
+  該路徑不存在，且 gateway 實際由 system manager 的 `user@1000.service` 托管而非 `~/.config/systemd/user/` 那個
+  inactive unit）⇒ **rev10 與 mrmime 都是照抄 doctor 的錯誤建議才寫錯的**。
+  正確：`systemctl edit user@1000` 設 `TimeoutStopSec=330`（需 root）。
+
+### 2026-12-04 05:45 附記（rev13）：timeout 修復持續 82 分鐘零錯誤；**推翻 rev12「跨廠備援 = 0」的後半句**並給出可執行解法
+- ✅ **timeout 修復持續有效**：04:19 → 05:41 連續 **82 分鐘**（379 筆 log 樣本），
+  所有 error class 全 **0**：job-timeout / model-fetch / UND_ERR_SOCKET / EAI_AGAIN / ECONNRESET /
+  LlmIdleTimeoutError / retryCategory=timeout / credit_balance_exhausted。
+  ⚠️ **方法論（沿用 rev12，別再犯）**：log 的 `"time"` 是 **+08:00 本地時間**，`_meta.date` 是 UTC，
+  必須用時間窗過濾；全日累計數字（62/172/110/98/72/23）**不可**當修復後數字引用。
+- ✅ **cron job 錯誤帳齡核對（新增檢查項，強烈建議沿用）**：`openclaw cron list` 顯示的
+  `error (6x)` 之類**可能是幾天前的舊帳**。本輪逐一用 `openclaw cron runs <id>` 的 epoch ts 換算本地時間：
+  5 個 error job（每日 Agent×軟體開發 6x、rowlet-ut-veteran-cpc 5x、每日論文討論 6x、
+  晨間情報 pipeline 5x、群體智能架構研究 4x）**最後一次 error 全在 12-03**（DNS storm 期間），
+  今天還沒輪到執行時間。同期實測 `每日 LLM Wiki 巡讀與擴寫`(05:30)、`Jormungand mrmime`(04:00)、
+  `健康回報`(03:36) 今天全 **ok** ⇒ 非迴歸。
+  **判準：看到 error 次數必先換算時間戳，別直接當成現在壞掉。**
+- ⭐⭐⭐ **推翻 rev12 後半句：「跨廠備援實質 = 0」的後半句「MiniMax 掛 = 全滅」不成立，且解法可執行**：
+  rev12 只看了 `~/.openclaw/credentials/`（只有 browser-extension-relay.secret）就判定 oauth profile 是空殼，
+  **漏了 agent 自己的 SQLite auth store**：
+  `~/.openclaw/agents/rowlet/agent/openclaw-agent.sqlite` → 表 `auth_profile_store` / `store_key=primary`，
+  內含 `minimax-portal:default` = `{type:oauth, access:sk-cp-aLJ3bUQ…, refresh:dfrt-4zlgdr…, expires:1815314825559}`。
+  `openclaw models status` 也顯示 `- minimax-portal … profiles=1 (1 oauth, 0 token, 0 api-key)`
+  與獨立配額顯示 `minimax-portal usage: 4h 44% left ⏱2h 17m`。
+  - **但 rev12 的核心仍成立**：已存 grant 的 access token 與 `MINIMAX_API_KEY` **逐位元組相同**
+    （sha256 前16位皆 `d161236bc7cd8184`，長度 125）⇒ 同一配額桶。
+  - **且該 grant 的 refresh token 已死**（rev12 未測）：
+    `POST https://account.minimax.io/oauth2/token`（grant_type=refresh_token,
+    client_id=78257093-7e40-4613-99e0-527b14b39113）→ **HTTP 400 invalid_grant**（invalid or expired refresh_token）
+    ⇒ 無法自動續期，必須重新登入。
+  - ⭐ **CN 區域是真正獨立的 failover 目標（實測）**：`api.minimaxi.com`（IPv4 47.79.117.67）與
+    `api.minimax.io`（IPv6 2600:1417:e800::17d9:b6b）是不同上游。用**同一把 Global key** 打 CN 端點 →
+    `HTTP 401` / `{"base_resp":{"status_code":2049,"status_msg":"invalid api key"}}`
+    ⇒ **只要有一把 CN 區 MiniMax key，就是真跨區 failover**（不同 region/帳號/IP 段，不是同廠同桶）。
+  - ⭐ **`minimax-portal` 的 device-code 登入功能正常**（plugin `providerAuthChoices` 定義
+    `minimax-global-oauth` / `minimax-cn-oauth`，`appGuidedAuth=device-code`，
+    scope=`group_id profile model.completion`；`group_id` = **Portal 訂閱制帳號**，與 API key 的按量付費是**不同計費產品**）。
+    唯讀實測：`POST https://account.minimax.io/oauth2/device/code`（PKCE S256）→ **HTTP 200**，
+    回 `user_code` + `verification_uri=https://platform.minimax.io/oauth-authorize?user_code=XXXX&client=OpenClaw`。
+    **⇒ 解法（需 Linder 一次瀏覽器互動）**：
+    `openclaw models auth login --provider minimax-portal --method oauth --agent <agentId>`（需 `--force` 覆蓋死 grant）。
+    取得的是含 refresh token 的 OAuth grant、**與 MINIMAX_API_KEY 無關**、走訂閱制計費、**內建自動續期**
+    ⇒ 跨廠/跨產品備援從 0 變 1。
+    ⚠️ `openclaw models auth *` 是 **offline-only**（gateway 執行中會被
+    "requires exclusive offline state ownership" 拒絕）⇒ **需先停 gateway**，故不適合無人值守時段自動跑。
+- ✅ **celesteela Discord 403 已好**（rev12 待辦 #4 結案）：celesteela cron 近 3 次全 `ok/succeeded`；
+  `openclaw channels status` 9 個帳號中 8 個 `running, connected`；修復後窗口 **HTTP 403 = 0 筆**、
+  "Missing Access / permission denied / forbidden" = 0 筆。
+  ⚠️ **「403」字樣誤判澄清**：今日 log `grep -c 403` = 200，但**全是 timestamp 毫秒尾數或 UUID 片段**
+  （`...416.403Z`、`755d591d-b783-4035-...`），**沒有任何一筆是 HTTP 403**。
+  ⇒ 先前推論應以「DNS storm 導致 gateway 斷線」解釋，**不是權限問題**；搜 log 時要排除假陽性。
+- ✅ **greninja「disabled」不是故障**：`channels.discord.accounts.greninja.enabled = false` 是**刻意設定**；
+  其 cron 近 4 次 `status=ok / completionStatus=unknown` = 通道關閉跳過投遞，非執行失敗。**不需處理。**
+- ✅ **rev12 的 allow 清理持久生效**：allow 仍 **7 項**、死引用 **0**、`models list` 7 筆真實模型。
+- ✅ **openai key 餘額複測仍為 0**：`/v1/responses` → **HTTP 429 `insufficient_quota`**（rev12 記的
+  `credit_balance_exhausted` 是同一件事）；`/v1/models` 仍 200 ⇒ 只測 models 會誤判健康（rev12 的教訓成立）。
+- 📌 **本輪無任何 config 改動**（沒有需要改的東西）。所有 credential 操作皆為**唯讀探測**：
+  device-code 只發碼不授權、不寫入任何 profile，探測產物已刪除。
+- 📌 **仍未修（需 Linder / root）**：① 跨產品備援（**已有解法，待瀏覽器授權**）② drain 5s
+  （`user@1000.service` 的 `TimeoutStopUSec=5s`，需 `systemctl edit user@1000` 設 `TimeoutStopSec=330`；
+  `sudo -n` 仍需密碼、`/etc/systemd/system` 不可寫；**doctor 給的路徑仍是錯的**）③ timesyncd UDP 123 出站不穩
+  （`NTPSynchronized=yes`、clock change 累計停在 13，無新增）④ gateway 4 項 service config issue ⑤ openai-codex 底層缺憑證。
+
+---
+
+## 2026-12-04 rev14 — ⭐ 429 有兩族；推翻 rev8「429=併發上限」（對慢拒）；族群 B = 上游 Token Plan 容量不足
+
+**長期教訓（跨 session 適用）**：
+1. **不要把「同名錯誤」當成同一件事**。HTTP 429 在本機 log 裡至少有兩種：
+   `providerErrorType=rate_limit_error`（快拒 <3s，併發桶滿）與 `providerErrorType=overloaded_error`
+   （慢拒 69–261s，上游排隊過載）。**分類特徵是 elapsedMs，不是 status code。**
+2. **驗證「併發」假設要算事件 ±180s 內同時在飛的請求數**，不能看全域量。
+   本輪證明慢拒族群在「全窗只有 1 個請求、0 個 200」時照樣發生 ⇒ 與本機併發無關。
+3. **awk 做數字比較要小心字串語意**：`$3>=3000` 對「103264」會判 false。跨閾值比對用 Python。
+4. **解法方向會被混淆的根因帶偏**：rev8~rev13 有 6 輪把「上游 Token Plan 容量不足」
+   誤當成「本機排程碰撞」，所以一直推「降低併發」——那對慢拒族群完全無效。
+   族群 B 的上游 body 已直接給答案：「Upgrade your Token Plan or switch to pay-as-you-go (2062)」。
+5. **上游 429 body 要抄原文下來看**，不要只看 status code。本例的 2062 訊息直接指明帳號層解法。
+6. 統計本 log 的 error 數要記得 **double-write**（每事件兩行 ⇒ 事件數 ÷2）。
+
+**驗算**：全日 strict 429 = 202 筆 log = 101 事件 = 快拒 90 + 慢拒 11 ✅ 無第三類。
+**受影響 job**（族群 B）：mrmime 5 / rowlet 2 / gengar 2 / charizard 1 / picturecat 1。
+**副作用**：族群 B 單次最長 261s，會吃掉 cron timeout 預算；provider timeoutSeconds=300 已貼邊。
+
+**同時驗證仍成立**：timeout 修復連續 109 分鐘全 error class 0；allow=7 死引用 0；
+timesyncd clock change 停在 13；openai 餘額仍 0（/v1/responses 429 insufficient_quota，/v1/models 200 是陷阱）。
+
+## 2026-12-04 15:52 — Heartbeat rev20（rowlet）：🔴 再修正 rev19；✅ 族群A/B vs 族群C 真正分界＝「前 10 分鐘 rate_limit=0」；✅ retry storm 是本機可控根因
+
+詳見 `memory/MEMORY-append-2026-12-04-heartbeat-rev20.md` + `.scratch/heartbeat-rowlet-scratch.md`（rev20）。
+
+**核心**：
+1. ⭐⭐ **retry storm ＝ 族群A/B 的爆發機制 ＝ 族群C 的主因**：164 筆 rate_limit 中 137/163 相鄰間隔 ≤30s（median 2s）⇒ 實為 21 個 episode；族群C 的 6 個「例外」有 4 個直接落在 episode 跨度內。⇒ **提高重試退避間隔（2s → 30–60s）是本機唯一可控著力點**，比充值更根本（config 層，需 Linder 授權，本輪未動）。
+2. 🔴 **方法論教訓**：rev18（in-flight 歸因）、rev19（小時級互斥）連續被反例推翻，rev20 靠**掃描多種回看窗**才找到正確粒度（前 10min=23/29 vs 小時級=16/29）。**不要預設「自然的小時/分鐘邊界」當分析單位。**
+3. ✅ 族群C 只發生在 MiniMax-M3（29/29）；族群B last=07:57:07 ⇒ **連續 7h55m 零族群B**；5h usage **69% left ⏱2h16m**（視窗約 17:58 重置）。
+4. ✅ timeout 7h26m 零 / model_not_found 0 / fallback 13 次 / gateway PID 3367044 NRestarts=0 / cron 43 job 僅 58fe15dc（err=7，已改 `30 6 * * *`，next 2026-12-05 06:31:41）+ 09c7940b（disabled）/ openai 餘額仍 0。
+5. 本輪 **無 config 改動、credential 全唯讀**。

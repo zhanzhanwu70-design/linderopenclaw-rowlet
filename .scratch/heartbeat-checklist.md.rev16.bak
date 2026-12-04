@@ -1,0 +1,247 @@
+# Heartbeat Checklist — rowlet (rev16, 2026-12-04 08:10 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev16：⛔ **推翻 rev8–rev15 共同的一項前提**：「真 2056 全日 = 0」是錯的 —— 並發現**第三族 429（2056 Token Plan 額度耗盡）**
+
+本輪（06:40 → 08:10）發生了一件**前 8 個 revision 都沒看見**的事：
+**07:02–07:57 有 55 分鐘的「MiniMax Token Plan 額度耗盡」事件（上游碼 2056）**，
+橫掃 **9 個 cron job、7 個 agent**，全部 `errorReason=billing`。
+rev8/rev13/rev14/rev15 都寫著「真 2056 全日 = 0」⇒ **該前提被推翻**。
+本輪**無 config 改動**，credential 全唯讀。
+
+---
+
+## 🔥🔥 一、三族 429 的完整分類（本輪用「fingerprint × 時間窗 × elapsed」三維重製）
+
+過往的分類靠 `providerErrorType`（只有 rate_limit / overloaded 兩值）⇒ 分不出族群。
+本輪改用 **`rawErrorFingerprint`**（上游錯誤 body 的雜湊）＋**時間窗**＋**elapsedMs** 三維交叉，得到**三個互斥族群**：
+
+| 族群 | fingerprint | 上游語意 | 次數 | elapsed 特性 | 時間窗 | providerErrorType |
+|---|---|---|---|---|---|---|
+| **族群 A** | `0a5f987247c6` | 併發/速率桶上限（2062 語系） | **108** | fast only（**302–2,131ms**），slow = **0** | 01:09:29 → 08:07:21 | rate_limit_error |
+| **族群 B** ⭐新 | `53406339ae74` | **Token Plan 額度耗盡（2056）** | **55** | fast only（**357–2,590ms**），slow = **0** | **07:02:16 → 07:57:07** | rate_limit_error |
+| **族群 C** | `dcd0a94215c9` | 上游過載（2062 / overloaded） | **20** | **slow only（60,774–260,839ms）**，fast = **0** | 00:02:08 → 08:03:52 | overloaded_error |
+
+**關鍵：新族群 B 的時間窗（07:02–07:57）與上游 2056 出現窗（07:02:19–07:57:25）完全重合**，
+且 2056 之後**再無一筆族群 B 事件**（07:58 起 = 0），時序上完全對得上。
+
+⚠️ **rev15 的「族群 B = overloaded_error（慢拒，12 次）」命名與本輪「族群 B = 2056（快拒，55 次）」是不同東西。**
+為免混淆，**本輪起族群命名重編**：A=併發桶、B=**2056 額度耗盡（本輪新增）**、C=overloaded 慢拒。
+（rev15 所謂族群 B 對應本輪的**族群 C**；rev15 的 12 次 → 本輪 20 次。）
+
+### 三族的指紋是 1:1 綁定，互不重疊
+```
+fp=0a5f987247c6  n=108  全 rate_limit_error（fast）
+fp=53406339ae74  n= 55  全 rate_limit_error（fast, 2056）← 過往 8 個 rev 全部漏掉
+fp=dcd0a94215c9  n= 20  全 overloaded_error（slow）
+```
+⇒ **`providerErrorType` 不足以分類 429**；必須看 `rawErrorFingerprint`。
+（`openclaw models status`/cron 狀態欄位更看不到。）
+
+---
+
+## 🔥 二、為何 rev8–rev15 全都漏掉 2056（方法論缺陷，必須記下）
+
+**過往只數 `status=429 elapsedMs=` 這類 `[model-fetch] response` 行**，
+但 **2056 的 body 文字只出現在 `diagnostic` / `cron` 行的 error 字串裡**，
+而 `[model-fetch] response` 行**只帶 status/elapsed、不帶 body**。
+⇒ 只 grep `status=429` 會把「**併發桶型 429（族群 A/C）**」數得很準，
+但對「**body 才有碼的 429（族群 B / 2056）**」會**整族漏算**。
+
+**兩類行必須交叉統計**（本輪已驗證）：
+| 行的型態 | 帶什麼 | 用途 |
+|---|---|---|
+| `[model-fetch] response provider=… status=429 elapsedMs=… dispatcher=… requestId=…` | status / elapsed / provider / requestNumber | 算併發、算族群 fast/slow |
+| `embedded_run_agent_end`（`isError:true`） | `rawErrorFingerprint` / `providerErrorType` / `failoverReason` / httpCode | **算族群歸屬（唯一可靠來源）** |
+| `diagnostic` / `cron` 行的 `error="All models failed…"` | **上游 body 全文（含 `(2056)` / `(2062)`）** | **算上游錯誤碼** |
+
+**修正指令（取代舊版 grep）**：
+```bash
+# ✅ 族群歸屬（權威）
+grep -ao 'rawErrorFingerprint":"sha256:[a-f0-9]*"' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+# ✅ 上游錯誤碼（權威，別用 status=429 反推）
+grep -ao '(2056)\|(2062)' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+# ⚠️ 舊指令只數 status=429 ⇒ 會漏掉整個族群 B
+```
+
+---
+
+## 🔥 三、族群 B（2056）的機制：**是累計額度，不是併發**
+
+### 證據 1：族群 B 全程 fast（357–2,590ms）
+上游**秒回** 2056 ⇒ 不像排隊過載（族群 C 的 60–260s），更像**查帳後直接拒絕**。
+
+### 證據 2：族群 B 期間量測到的併發 = 0
+用「request 起始時間 = 回應時間 − elapsedMs」重建在飛請求，於 07:02–07:57 窗口逐點量測：
+
+| 時點 | 在飛 429 請求數 |
+|---|---|
+| 07:05 | **0** |
+| 07:15 | **0** |
+| 07:25 | **0** |
+| 07:35 | **0** |
+| 07:45 | **0** |
+| 07:55 | **0** |
+
+⇒ **族群 B 與本機併發量無關**（不是 rev8 的「併發桶」，也不是 rev15 保留的「本機因素未排除」）。
+⇒ 這修正了 rev15 的降級說法：**族群 B 已可確定是帳號層累計額度耗盡**。
+
+### 證據 3：時序完全符合「額度視窗用盡 → 視窗重置」
+- 族群 B 開始 **07:02:16**，第一筆 2056 body **07:02:19**
+- 族群 B 結束 **07:57:07**，最後一筆 2056 body **07:57:25**
+- **07:58 起族群 B 與 2056 皆為 0**，族群 A 立即恢復正常（08:06–08:07 仍有正常 429/成功）
+- **本輪 08:10 實測探測：`minimax` x-api-key 與 `minimax-portal` Bearer 全部 HTTP 200**（同一把 key，sha 前 16 碼 `d161236bc7cd8184`）
+
+⇒ **配額桶是 per-account（per-key）的累計用量視窗**；族群 A（併發桶）與族群 B（額度視窗）是**兩個獨立的限流機制**，兩者同時存在。
+
+### 證據 4：族群 B 期間**跨 provider 名稱**也擋 ⇒ 再次證實同一配額桶
+`minimax`（x-api-key）與 `minimax-portal`（OAuth/Bearer）在 07:02–07:57 **同時**回 2056
+⇒ 與 rev13/rev15 結論一致：**兩者共用同一 Token Plan 額度，改 provider 名稱無效**。
+
+---
+
+## 🔥 四、族群 B 的實際 blast radius（本輪新增 9 個 job 失敗）
+
+**所有**在 07:00–08:00 跑到模型的 job 都掛，且 `errorReason` 分兩種：
+
+| errorReason | 代表 job | 訊息 |
+|---|---|---|
+| **`billing`** | `58fe15dc` 每日論文討論、`88810bfe` BBC News、`02eb0989` Picturecat Keep-Alive、`9d8b6001` Gengar Keep-Alive、`880b5c17` Celesteela Keep-Alive、`c29eca0f` Heartbeat(gengar) | `All models failed (N): minimax/MiniMax-M3: 429 … (2056)` |
+| **`rate_limit`** | `ffc90b7d` Heartbeat(charizard) | 同上，但 errorReason 歸到 rate_limit |
+| **`unknown`** | `3acd15c2` Heartbeat(roaringmoon) | `Auto-compaction failed before the next model request: All models failed (2): minimax-portal/MiniMax-M2.7: 429 … (2056)` |
+
+⚠️ **`errorReason` 的分類本身不可靠**：同一個 2056 錯誤，在不同 job 被標成 `billing` / `rate_limit` / `unknown`。
+⇒ **判定 2056 只能看 error 字串裡的 `(2056)` 或 fingerprint `53406339ae74`，不能看 errorReason。**
+
+### ⭐ 本 heartbeat job 自己也中招
+`d82f78e3 heartbeat-rowlet` 07:00 那輪：日誌有
+`All models failed (3): minimax/MiniMax-M3: 429 … (2056) | minimax/MiniMax-M2.7: 429 … (2056)`。
+⇒ **heartbeat 本身不是免疫的**；過去的「連續 7 類 error 全 0」並不代表 2056 也被監控到（因為 2056 不在舊的 7 類裡）。
+
+---
+
+## 🔥 五、族群 C（overloaded 慢拒）更新：20 次，且**仍在增加**
+
+rev15 記 12 次，本輪 **20 次**（新增 2 次）：
+
+| 新事件 | elapsedMs | agent | 時間 |
+|---|---|---|---|
+| 08:02:13 | — | — | 族群 C 第 19 次 |
+| 08:03:52 | — | — | 族群 C 第 20 次（本日最後一次） |
+
+- elapsed 範圍 **60,774 – 260,839ms**（下限自 62,328 → **60,774ms**，仍在緩慢下探）
+- 族群 C **至今仍只有 fast=0 / slow=20**，即**100% 都是慢拒**，分界線穩定
+- dispatcher 分布：reused 12 / new 8 ⇒ **與連線層無關**（rev15 待辦 3 已驗：new 佔 40%，不集中在 new）
+- 本輪族群 C **沒有任何一次**出現於族群 B 的 07:02–07:57 窗口內 ⇒ 兩族群**不重疊**
+  ⇒ 佐證兩者是不同機制（族群 B=累計額度、族群 C=上游過載排隊）
+
+---
+
+## ✅ 六、timeout 修復仍有效（04:19 → 08:10，**再 92 分鐘**）
+
+窗口 `04:19 → 08:10`（13,655 筆日誌）：
+
+| error class | 全日累計 | **04:19–08:10（本輪）** |
+|---|---|---|
+| `job execution timed out` | 62 | **0** |
+| `[model-fetch] error` | 172 | **0** |
+| `UND_ERR_SOCKET` | 110 | **0** |
+| `EAI_AGAIN` | 98 | **0** |
+| `ECONNRESET` | 72 | **0** |
+| `LlmIdleTimeout` | 23 | **0** |
+| `credit_balance_exhausted` | 88 | **67**（← 全部來自 hour 07 的 OpenAI fallback 嘗試） |
+
+⇒ **連續 231 分鐘（04:19→08:10）6 類網路/timeout error 全 0**。timeout 修復持續有效，無迴歸。
+⇒ ⚠️ **`credit_balance_exhausted` 不再是 0**——但這**不是**新故障：它是 07:00–07:57 期間
+MiniMax 2056 時，OpenAI fallback 被嘗試而回報餘額不足。**反而證實「跨產品備援 = 0」**。
+
+---
+
+## ✅ 七、rev13–rev15 待辦逐項複驗
+
+| 項目 | 結果 |
+|---|---|
+| allow 清理持久生效 | ✅ allow=7、**死引用 0**（`openclaw models status` 確認 Allowed models 7 筆皆有效） |
+| provider timeoutSeconds | ✅ 三家皆 300 |
+| gateway 健康 | ✅ **user-level** `openclaw-gateway.service` active running，PID **3367044**，uptime ~5.3h（⚠️ `systemctl is-active` 走 system scope 是**假警報**，要用 `systemctl --user`） |
+| 磁碟 / 負載 / 記憶體 | 磁碟 **83%**（80G free）、load 1.28/0.84/0.63、mem 11Gi/31Gi used、uptime 53 天 |
+| MiniMax 供應 | ✅ **已恢復**：`minimax` x-api-key（M3 / M2.7）與 `minimax-portal` Bearer（M3）**全 200**；key sha 前 16 碼 `d161236bc7cd8184` |
+| openai key 餘額 | ❌ 仍不可用。本輪發現 **openai 的 key 是 env-only**（`OPENAI_API_KEY` 只在 gateway process env，`models.json` 只有 `marker(secretref-managed)`），**我（rowlet process）讀不到**，故無法直接 curl 驗證；但日誌顯示 **hour 07 有 67 筆 `credit_balance_exhausted`** ⇒ **餘額仍為 0**，與 rev13/rev14/rev15 一致 |
+| ChatGPT-OAuth 備援 | ❌ 仍死（`~/.openclaw/credentials/` 只有 `browser-extension-relay.secret`；`openai-codex` 的 apiKey 字面值就是字串 `openai-oauth`，**那不是憑證**） |
+| timesyncd | ✅ `System clock synchronized: yes` / `NTP service: active`；clock change 仍停在 13 |
+| drain 5s | ❌ `user@1000.service TimeoutStopUSec=5s` → **仍需 root** |
+| `58fe15dc` 驗收 | ⛔ **07:00 新帳 = error（7x）**，errReason=billing，**族群 B 所致** |
+| `08b7c00b` 驗收 | ✅ **06:40 → ok**（今日首次，舊帳已清） |
+| `45ccf4e9` 驗收 | ✅ **08:00 → ok**（晨間情報 pipeline 成功發佈，走備援路徑） |
+| `b37129c0` 驗收 | ⏳ **08:00+stagger15m = 08:15 才輪到**，本輪尚未驗收（上次 run 仍是 12-03 的 timeout 舊帳） |
+
+---
+
+## 📌 八、仍未修（依嚴重度，含本輪更新）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | ⭐ **MiniMax Token Plan 累計額度耗盡（族群 B / 2056）** | 🔴 **最高（升級）** | **Linder（帳號/計費層）** | **本輪實證 55 分鐘真實爆額度**（07:02–07:57），橫掃 9 job / 7 agent；已證實**與併發無關**、**跨 provider 同桶**、**視窗重置後自動恢復**。rev8–rev15 的「2056 全日=0」前提**作廢** |
+| 2 | **族群 A 併發桶上限**（108 次，fast 429） | 🔴 高 | Linder | 不變；與族群 B 為**兩個獨立機制** |
+| 3 | **族群 C 上游過載**（20 次，60–261s 慢拒） | 🔴 高 | Linder | 12 → **20** 次；elapsed 下限 62,328 → **60,774ms**；**仍在增加** |
+| 4 | **跨產品備援 = 0**（openai 餘額 0，**本輪再證**：hour07 有 67 筆 credit_balance_exhausted；ChatGPT-OAuth 死） | 🔴 最高 | Linder | **加強**：族群 B 期間 fallback 全部無效 ⇒ MiniMax 爆額度時**全機無備援** |
+| 5 | **drain 5s**（`user@1000.service TimeoutStopUSec=5s`） | 🔴 高 | root | 不變。`systemctl edit user@1000` 設 `TimeoutStopSec=330`（doctor 建議路徑仍錯） |
+| 6 | **timesyncd NTP 出站不穩** | 🟠 中高 | root | clock change 仍停在 13，未新增 |
+| 7 | gateway 4 項 service config issue | 🟡 中低 | Linder | 不變 |
+| 8 | `openai-codex` provider 缺憑證（apiKey 字面值 = `openai-oauth`） | 🟢 低 | Linder | 不變 |
+| 9 | ⭐ **cron `errorReason` 分類不可靠**（同一 2056 被標 billing/rate_limit/unknown） | 🟡 中 | — | **新增** |
+| 10 | ⭐ **族群 C 上游過載仍在增加**（今日已 20 次） | 🟠 中高 | Linder | **新增**：連 2 輪各 +2～+8 次，非趨緩 |
+| 11 | provider `timeoutSeconds=300` 對族群 C 貼邊 | 🟢 低（已降級） | — | 不變：族群 C 的 elapsed 是**上游排隊**，非本機 timeout，加 timeout 無用 |
+
+---
+
+## 🔧 九、本輪驗證過的查詢（取代舊版）
+
+```bash
+# ① ⭐⭐⭐ 族群三分（權威）：fingerprint
+grep -ao 'rawErrorFingerprint":"sha256:[a-f0-9]*"' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+# → 108 = 0a5f987247c6 (族群A fast) / 55 = 53406339ae74 (族群B 2056) / 20 = dcd0a94215c9 (族群C slow)
+
+# ② ⭐⭐⭐ 上游錯誤碼（權威）：body 才有碼，status=429 反推不到
+grep -ao '(2056)\|(2062)' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+# → 2056: 69 / 2062: 3
+
+# ③ ⭐⭐⭐ 在飛併發量（族群 B 期間 = 0）
+#    request 起始 = response 時間 − elapsedMs；逐點數重疊區間
+
+# ④ ⭐⭐ 族群 fast/slow 拆分（要 join model-fetch response ↔ agent_end）
+#    只有 agent_end 帶 fingerprint；只有 model-fetch response 帶 elapsed → 必須 join
+
+# ⑤ ⭐⭐ 配額已恢復驗證（baseUrl 必須是 /anthropic/v1/messages，用 /v1/messages 會 404 誤判）
+curl -s -m 30 -w 'HTTP=%{http_code}\n' https://api.minimax.io/anthropic/v1/messages \
+  -H "x-api-key: $KEY" -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
+  -d '{"model":"MiniMax-M3","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'
+# → HTTP 200
+
+# ⑥ ⭐⭐ openai key 讀取方式修正
+#   openai 的 apiKey 是 {'source':'file','provider':'openai_key_file','id':'value'} 或
+#   marker(secretref-managed) → 真正的 key 只在 gateway process env（我讀不到）
+#   ⚠️ 別用 models.json 的 apiKey 欄位當憑證（會拿到 marker 或 'openai-oauth' 字面值）
+
+# ⑦ ⭐ gateway 健康（要用 --user，system scope 是假警報）
+systemctl --user is-active openclaw-gateway; systemctl --user show openclaw-gateway -p MainPID --value
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ `agents.defaults.modelPolicy.allow` = 全機共用但純顯示層。
+- ❌ **plugins / provider / auth 層不可自行改**。本輪**未做任何 config 改動**，credential 全唯讀。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ 升級 MiniMax Token Plan / 充值 OpenAI ＝ 帳號/計費層 ⇒ **需 Linder 親自處理**。
+
+## 📌 下一步（下一輪）
+1. **追族群 B（2056）是否再現**：若再現，記錄「起始時間 → 結束時間」＝ 額度視窗長度，推算 Token Plan 的重置週期，給 Linder 一個明確的「每 N 小時會爆一次」的量化事實。
+2. **驗收 `b37129c0`（08:00+15m stagger ⇒ 08:15）** 是否清掉最後一個 12-03 舊帳。
+3. **追族群 C 第 21+ 次**並記 elapsed 下限是否跌破 60s（⇒ 族群 A/C 分界線要重畫）。
+4. **把「族群三分監控」做成可重跑的 script**（放 `scripts/`），讓每輪不必重寫 join 邏輯。
+5. 觀察族群 B 期間若 openai 有餘額，fallback 是否真能接手（目前 67 筆 credit_balance_exhausted 顯示不能）。

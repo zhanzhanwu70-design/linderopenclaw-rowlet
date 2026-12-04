@@ -1,0 +1,156 @@
+# Heartbeat Checklist — rowlet (rev8, 2026-12-04 03:20 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過，直到有人實際設定。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+## 🔥🔥 rev8 重大更正：rev7 的「根因 #1」是錯的，本輪用實驗推翻
+rev7 說「把 5 個 job 的 `payload.model` 從 `minimax-portal/MiniMax-M3` 改成 `minimax/MiniMax-M3`
+就能消除 portal 429」。**實測證偽：兩個 provider 共用同一個上游配額池，改 provider 名稱不會減少 429。**
+
+### 實驗證據（本輪 03:10–03:15，live）
+同一把 `MINIMAX_API_KEY`、同一個 baseUrl `https://api.minimax.io/anthropic/v1`、同一個 model `MiniMax-M3`：
+
+| 測試 | 結果 |
+|---|---|
+| portal 路徑（Bearer）單發 ×3 | 200 / 200 / 200（0.78–0.91s）|
+| api-key 路徑（x-api-key）單發 ×3 | 200 / 200 / 200（0.79–1.18s）|
+| **12 並發（Bearer）** | 12/12 = 200 |
+| **20 並發（Bearer）** | 15×200 + **5×429** |
+| **30 並發（x-api-key，切換到另一個 provider 名稱）** | **30/30 = 429** ⚠️ 決定性 |
+| **40 並發（x-api-key）** | **40/40 = 429** |
+| 冷卻 20s 後 **序列** 10 次（x-api-key） | 10/10 = 200 |
+| 緊接著 25 並發（Bearer，切回另一條路徑） | 23×200 + 2×ERR |
+| burst 15 × 三種 model（M3 / M2.7 / M2.7-highspeed）各測 | 全部 15/15 = 200 |
+
+### 結論（三點，都與 provider 名稱無關）
+1. **配額桶是 per-account（per-key），不是 per-provider、不是 per-auth-header、不是 per-model。**
+   - 30 並發打 x-api-key 全 429 → 立刻切 Bearer 又 23/25 成功 ⇒ 桶不認 auth 風格。
+   - 三種 model 在 burst 15 都全成功、在 burst 30 都全失敗 ⇒ 桶不認 model。
+2. **429 是「同時在飛的請求數」（in-flight 併發）上限，不是 RPM、不是額度耗盡。**
+   - 序列 10/10 成功 vs 並發 30/30 失敗 ⇒ 純併發問題。
+   - 上游錯誤碼 **2062**（Token Plan rate limit），**不是 2056**（額度耗盡，全日 0）。
+   - 今日 `grep -o 'Token Plan rate limit' | wc -l` = 8 行 = 4 事件；2056 = 0。
+3. **rev7「portal 憑證缺失」也是錯的。** portal provider 雖無 `apiKey` 欄位，
+   但 gateway 服務 env 裡有 `MINIMAX_API_KEY`（列在 `OPENCLAW_SERVICE_MANAGED_ENV_KEYS`），
+   `providerAuthEnvVars` 讓它兩個 provider 都能用。實測 Bearer 與 x-api-key 各 3 次全 200。
+   ⇒ **rev6 的「憑證缺失」與 rev7 的「改 provider 名稱」兩個診斷都作廢。**
+
+### 那真正的放大器是什麼？→ **OpenClaw 的即時重試**
+- 429 延遲 median ≈ 0.5s = **快速拒絕** → OpenClaw 幾乎立刻重試 → 每次重試再抽同一個桶。
+- requestNumber 會一路爬到 **36、57**（01:09–01:13 那波 charizard/gengar/mrmime/rowlet 同時中招）。
+- 觀察到的 429 幾乎都落在 `:09 :11 :32 :41 :53` 這類「**多個 heartbeat 同時起跑**」的時刻，
+  而不是落在研究型 job 的排程槽（`:02 :10 :30 :38 :40`）。
+  ⇒ **單一 agent 的重試迴圈就足以抽乾共享桶**，多個 agent 同時起跑則互相踩。
+- ⚠️ log 裡「provider=minimax 的 429（98 次）」與「provider=minimax-portal 的 429（48 次）」
+  是**同一個桶**，只是呼叫時掛的名字不同。**不要拿 provider 維度去歸因。**
+
+## ✅ rev8 本輪驗證結果
+
+### 1. charizard heartbeat — **已自行恢復**（rev7 說「唯一壞的」已過時）
+- 02:53:00 起跑 → 21 次 retry（requestNumber 16→21）→ **03:08:44 完成，outcome=ok，duration=325s**
+- `state.lastStatus=ok`、`consecutiveErrors=0`、`lastError=None`、`nextRunAt=03:19`。
+- ⇒ 結論修正：**charizard 不是「結構性壞掉」，而是「被共享桶限流拖過牆」。**
+  上游一放行就過了。**真正的修法是降低同時在飛的請求數，不是改 model 名稱。**
+
+### 2. 全隊 job 健康度（36 個 job，03:15 實測）
+- **28 個 ce=0 健康**。
+- 7 個 ce>0：`a72cb46b` 每日Agent潮流研究(ce6)、`58fe15dc` 每日論文討論(ce6)、
+  `d7b0355b` mrmime Codex A2A(ce5)、`08b7c00b` rowlet-ut-cpc(ce5)、
+  `45ccf4e9` 晨間情報(ce5)、`ae91b967` LLM Wiki(ce4)、`b37129c0` 群體智能架構(ce4)。
+- ⚠️ **這 7 個全是 12-03 的舊傷**（最後一次執行都在 12-03 06:10–09:16，即那次上游事故期間），
+  **今天還沒輪到執行**（下一輪 05:30–07:00）。**不能斷言它們現在還是壞的。**
+- ⚠️ 其中 5 個的 `payload.model` 已經是 `minimax/MiniMax-M3`（api-key）→ 再次印證
+  「改 provider 名稱」對 429 毫無作用。
+- 唯一今天真的跑過又失敗的：`d7b0355b`（mrmime A2A，02:03 起，duration 2401s = 撞 timeoutSeconds=2400）。
+
+### 3. ✅ 本輪我已自行套用（只動我自己的 job，符合既有授權慣例）
+`heartbeat-rowlet` (d82f78e3)：
+```
+payload.model     : minimax-portal/MiniMax-M3  →  minimax/MiniMax-M3
+payload.fallbacks : [minimax/MiniMax-M3, minimax-portal/MiniMax-M2.7]
+                  →  [minimax/MiniMax-M2.7, openai/gpt-5.4-mini]
+```
+- 命令：`openclaw automations edit d82f78e3-b0d3-4213-9567-39289edaa2c1 --model minimax/MiniMax-M3 --fallbacks minimax/MiniMax-M2.7,openai/gpt-5.4-mini`
+- **誠實說明：依 rev8 實驗，這個改動不會消除 429**（同一個桶）。它的實際效果是
+  ①讓 primary 走有明文憑證的 api-key 路徑（不依賴 oauth profile 解析）；
+  ②fallback 鏈多一個**跨廠**選項。**不宣稱它修好了 429。**
+- 先備份 `openclaw.json` 到 /tmp 才改設定（本次只改 automation payload，未改 openclaw.json）。
+
+### 4. ✅ 網路層乾淨（重啟後 >01:18:37）
+UND_ERR_SOCKET = 0、Discord ws error = 0、READY timeout = 0、真 quota 2056 = 0。
+gateway `active`、load 0.55、mem 10/31 Gi、disk 82%。502/503 重啟後已歸零。
+
+### 5. ⭐⭐ celesteela Discord 403 — **仍未修，本輪 live 再確認**
+- `POST /channels/1338836482420510764/messages` → **HTTP 403 `{"message":"Missing Permissions","code":50013}`**
+- 對照 `POST /channels/1482607890098421842/messages` → **HTTP 200**
+- 目標頻道 =「寶可夢-pocket自由聊天區」，guild `1338068610744189009`。
+- Bot `1480205892262563970`（鐵火輝夜-ptcg輔助機器人）member overwrite：
+  allow=277025507328（SEND_MESSAGES / EMBED_LINKS / ATTACH_FILES / READ_MESSAGE_HISTORY /
+  USE_APPLICATION_COMMANDS / SEND_MESSAGES_IN_THREADS）、deny=103079507312
+  （ADD_REACTIONS / USE_EXTERNAL_EMOJIS / CREATE_PUBLIC_THREADS / CREATE_PRIVATE_THREADS）
+  → **VIEW_CHANNEL (0x400) 不在 allow 也不在 deny**（從 @everyone 繼承，而該 role 也無 0x400）= 403 根因。
+- Bot role `1480231932477313199` perms=8515702525261888，**VIEW_CHANNEL = False**。
+- 自修 `PUT /channels/{id}/permissions/{botId}` → 403 ⇒ bot 無 MANAGE_ROLES/MANAGE_CHANNELS，**無法自修**。
+- ✅ **ADMIN FIX（只需 channel 層）**：伺服器設定 →「寶可夢-pocket自由聊天區」(1338836482420510764)
+  → 權限 →「鐵火輝夜-ptcg輔助機器人」→ 勾選 **「查看頻道 / View Channel」(0x400)**。
+  不要改 role（role 對全 guild 生效）。
+
+### 6. 🔥 taskflow-tools plugin bug — **仍在燒，未停**
+- 今日 **5,376** 次 `plugin tool failed (taskflow-tools): Cannot read properties of undefined (reading 'managedFlows')`；
+  重啟後 544 次，仍以 **8 次/5 分鐘**持續（最後 03:11:00）。**其他 plugin 零失敗**（唯一一個在壞的）。
+- 根因：`~/.openclaw/extensions/taskflow-tools/src/index.ts:14` → `api.runtime.tasks.managedFlows`；
+  `openclaw/dist/` 全目錄 `grep -rl managedFlows` → **零命中** ⇒ `runtime.tasks` namespace 在 2026.12.1 已被移除。
+- **8 個 tool 全日 0 次實際呼叫** ⇒ 純負擔、零收益。
+- ✅ 停用：`openclaw.json` → `plugins.entries."taskflow-tools".enabled = false`。**需 Linder 授權。**
+
+### 7. ⚠️ openai fallback 也是壞的（billing）
+- `openai/gpt-5.4-mini` 是跨廠唯一逃生門，但 log 有 **10 次** `You have no credits remaining`（最後 01:11:53）。
+- ⇒ **跨廠冗餘實際為 0**：MiniMax 被限流時沒有任何備援可降級。
+- `models.providers["openai"].apiKey` = SecretRef（勿外洩）。
+
+## 📌 待 Linder 決定（我不自行執行）— 依優先級
+1. ⭐⭐⭐ **真正的修法是「降低同時在飛的請求數」，不是改 model 名稱。** 可選：
+   a. **把 heartbeat 的起跑時間錯開**（現在多個 agent 的 heartbeat 撞在 :08/:11/:32/:38 等，
+      一撞就是 4+ 個 agent 同時抽桶 → 直接抽乾）。錯開 5–10 分鐘就能大幅降併發。**零風險、只改排程。**
+   b. **給 MiniMax 帳號升 Token Plan / 改用 pay-as-you-go**（上游自己說「Upgrade your Token Plan」）。
+   c. **補一個真正跨廠的備援**（openai credits / Anthropic / Gemini key）——目前跨廠冗餘 = 0。
+   d. 重試要加 backoff（現在幾乎立即重試，反而加速抽乾）；log 沒有 `rate-limit same-model retry delayMs` 事件，
+      2026.12.1 似乎沒記這條。
+2. ⭐⭐ **openai credits**：補 `openai/gpt-5.4-mini` 餘額，否則無逃生門。
+3. ⭐ **celesteela channel 403**：管理員在頻道 1338836482420510764 給 ptcg bot 勾 View Channel (0x400)。
+4. ⭐ **taskflow-tools 停用**：`plugins.entries."taskflow-tools".enabled = false`（0 收益、每日 5,376 次錯誤）。
+5. ⭐ **移除 `minimax-portal/*` 從 `agents.defaults.modelPolicy.allow`**（防止再被選中；rev7 的理由已作廢，
+   但拿掉一個多餘的 provider 別名仍合理）。
+6. `openclaw update` 須在 gateway service 外的 terminal 執行，或走 Gateway update action。
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload（12-03 曾自行改 d82f78e3 的 timeoutSeconds，operator 未責怪）。
+- ❌ 其他 agent（charizard / roaringmoon / mrmime / 健康回報…）的 job 屬跨 agent，**需 Linder 授權才動**。
+- ❌ 動 `openclaw.json` 的 plugin / provider / auth 層 = 全機影響，**需 Linder 授權**。
+- ⚠️ 改 cron payload 前先備份 `openclaw.json`（`cp ~/.openclaw/openclaw.json /tmp/openclaw.json.bak.$(date +%s)`）。
+
+## 驗證過的 grep（安全模式，rev8）
+```bash
+LOG=~/.openclaw/logs/openclaw-$(date +%F).log
+grep -o 'status=429'                    "$LOG" | wc -l   # 真 429 事件數（今日 142）
+grep -o 'Token Plan rate limit'         "$LOG" | wc -l   # 真 2062 → 8 行 = 4 事件
+grep -oE '"(code|status|errorCode)":2056|code=2056' "$LOG" | wc -l   # 真 quota 2056 → 0
+grep -o 'UND_ERR_SOCKET'                "$LOG" | wc -l   # socket 掉線 → 0
+grep -o 'plugin tool failed (taskflow-tools)' "$LOG" | wc -l   # plugin bug → 5376
+grep -o 'code=50013'                    "$LOG" | wc -l   # Discord 403 → 4
+grep -o 'You have no credits remaining' "$LOG" | wc -l   # openai billing → 10
+# 時間過濾（rev7 修正後的正確寫法：cut 後用 $1，或不 cut 用 $4）
+grep 'status=429' "$LOG" | grep -oE '"time":"[^"]+"' | cut -d'"' -f4 | awk '$1 > "2026-12-04T01:18:37"'
+# 誰在打（⚠️ 不要用它歸因 provider，只看哪個 job）
+grep 'status=429' "$LOG" | grep -oE 'agent:[a-z0-9_-]+:cron:[0-9a-f-]{8}' | sort | uniq -c
+# 重試放大數
+grep 'status=429' "$LOG" | grep -oE 'requestNumber=[0-9]+' | cut -d= -f2 | sort -n | tail -3
+# job 目前的 payload.model
+openclaw automations list --json | python3 -c "
+import json,sys
+for j in json.load(sys.stdin)['jobs']:
+    p=j.get('payload') or {}
+    if 'portal' in str(p.get('model','')): print(j['id'], j['name'], p['model'])
+"
+```

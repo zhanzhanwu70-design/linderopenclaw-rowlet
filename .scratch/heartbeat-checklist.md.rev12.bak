@@ -1,0 +1,205 @@
+# Heartbeat Checklist — rowlet (rev12, 2026-12-04 05:12 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# 🎉 rev12：timeout 修復**持續有效**（已連續 53 分鐘零錯誤），並**完成 1 項改動**（allow 清單清理）
+
+rev11 的結論全部經本輪複驗成立。本輪新增三個**事實性新發現**（其中一個是根因級的），
+並完成 rev11 待辦 #8。
+
+---
+
+## ✅ 一、timeout 修復持續有效（04:19 → 05:09，連續 53 分鐘）
+
+**時間窗方法論（重要，避免再犯 rev10/rev11 的累計數字誤讀）**：
+本 log 的 `"time"` 欄位是 **+08:00 本地時間**，而 `_meta.date` 是 UTC。
+rev11 報的「62 次 timeout / 172 次 model-fetch error」是**全日累計**，不是修復後數字。
+**修正後必須用時間窗過濾**，不能引用全日累計：
+
+```bash
+LOG=~/.openclaw/logs/openclaw-2026-12-04.log
+# 修復後窗口（04:19 之後）：期望全部 0
+grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:0[0-8]):' "$LOG" | grep -ac "<error-class>"
+```
+
+| error class | 00:00–04:18（修復前） | 04:19–05:09（修復後） |
+|---|---|---|
+| `job execution timed out` | 62 | **0** |
+| `model-fetch] error` | 172 | **0** |
+| `UND_ERR_SOCKET` | 110 | **0** |
+| `EAI_AGAIN` | 98 | **0** |
+| `ECONNRESET` | 72 | **0** |
+| `LlmIdleTimeoutError` | 23 | **0** |
+| `retryCategory=timeout` | 15 | **0** |
+| `credit_balance_exhausted`（openai 餘額） | 21 | **0** |
+
+provider timeoutSeconds 仍為 openai=300 / minimax=300 / minimax-portal=300。
+36 個 job 中 **今日跑過的 15 個全部 ce=0 / ok**；7 個 ce>0 的**全部 lastRun 在 12-03**（今天還沒輪到），
+依 rev10 方法論不代表現在壞掉。
+
+---
+
+## 🔥 二、新發現（根因級）：DNS storm 的根因**已被 systemd 證實**（不只是推測）
+
+rev11 記錄 mrmime 的推測「timesyncd clock-step 沖掉 DNS 快取」，本輪找到**直接證據**：
+
+```bash
+journalctl --since "today" | grep 'Clock change detected'
+# systemd-resolved: 13 次 "Clock change detected. Flushing caches."
+# 全部落在 00:01:59 – 01:06:04
+journalctl -u systemd-timesyncd --since today | grep -i 'timed out'
+# 01:05:04 / 01:05:14 / 01:08:42 / 01:08:52 / 01:09:02 → ntp.ubuntu.com:123 (v4+v6)
+```
+
+**時序完全吻合**（DNS 錯誤按小時統計）：
+
+| 台北時段 | DNS/連線錯誤數 | 同時段 clock change |
+|---|---|---|
+| 00:00–00:59 | **223** | 11 次（00:01–00:39） |
+| 01:00–01:59 | **57** | 2 次（01:06） |
+| 02:00 之後 | **0** | 0 |
+
+⇒ **因果鏈確認**：NTP 伺服器不可達 → 系統時鐘被 step → systemd-resolved 清 DNS 快取
+→ 短時間內大量 EAI_AGAIN/UND_ERR_SOCKET → 連線全滅。
+**這也解釋了為什麼當時看起來像「上游掛掉」，實際上是本機時鐘問題。**
+
+**現況**：時鐘已穩定（`NTPSynchronized=yes`），DNS 解析 3 次 = 0.00s，
+NTP 伺服器（ntp.ubuntu.com / time.cloudflare.com :123）**現已可達**。
+⚠️ 但根因（UDP 123 出站被擋/不穩）**未修**（需 root 改 firewall 或改用 chrony）→ **有復發風險**。
+（本機 `sudo -n` 需密碼，我無法自行套用。）
+
+---
+
+## 🔥 三、新發現：`minimax-portal` **不是**獨立備援（rev8 的結論再確認，且我找到更強的證據）
+
+rev8 已證明「portal 與 api-key 共用同一配額池」。本輪找到**決定性證據**：
+
+```bash
+# ① gateway unit 傳給 gateway 的 env key 白名單
+grep Environment= ~/.config/systemd/user/openclaw-gateway.service | grep MANAGED_ENV_KEYS
+# → BRAVE_API_KEY,LLM_MONITOR_ENABLED,MINIMAX_API_KEY,OPENAI_API_KEY,...
+#   ★ 沒有 MINIMAX_OAUTH_TOKEN
+# ② minimax plugin 本身支援 MINIMAX_OAUTH_TOKEN（minimax-portal 的正統憑證）
+#    ~/.openclaw/extensions/a2a-gateway/node_modules/openclaw/dist/extensions/minimax/openclaw.plugin.json
+# ③ minimax-portal provider 本身沒有 apiKey 欄位 → 只能吃同一個 MINIMAX_API_KEY
+# ④ secrets/minimax-api-key.txt 與 config 內 inline key **完全相同**（同 125 字元、同前綴 sk-cp-aLJ3bU）
+```
+
+⇒ **gateway 只有一把 MiniMax 憑證**。`minimax-portal` 用同一把 key、同一個 baseUrl
+（`https://api.minimax.io/anthropic/v1`）、同一個上游帳號 → **同一配額桶**。
+實測兩種 auth header 都 200（bearer / x-api-key），但那是同一個桶。
+
+### ⚠️ 這讓「跨廠 fallback」**實質 = 0**（rev11 的說法，本輪獲得完整證據鏈）
+
+`openclaw models list` 顯示的**真實** fallback 鏈：
+```
+minimax/MiniMax-M3      = default
+minimax/MiniMax-M2.7    = fallback#1   ← 同廠同桶
+openai/gpt-5.4-mini     = fallback#2   ← 跨廠，但金流見下
+```
+9 個 agent（rowlet/charizard/gengar/roaringmoon/greninja/gengar/celesteela/picturecat/mrmime/flaaffy）
+**全部是同一條鏈**：`primary=minimax/MiniMax-M3, fallbacks=[minimax/MiniMax-M2.7, openai/gpt-5.4-mini]`。
+
+**openai 那把 key 現況（實測，非推測）**：
+```
+GET  https://api.openai.com/v1/models      → http 200  (認證有效)
+POST https://api.openai.com/v1/responses   → http 429
+     {"code":"credit_balance_exhausted","message":"You have no credits remaining."}
+GET  /dashboard/billing/credit_grants      → http 403 (僅 session key 可查)
+```
+⇒ **認證有效但餘額為 0**。fallback#2 會 429 後才失敗，**等於沒寫**。
+另：`auth.profiles` 裡的 `openai:lindviorair@gmail.com` 與
+`openai:chatgpt-lindviorair@gmail.com`（mode=oauth）**在磁碟上找不到任何 token 存放處**
+（`~/.openclaw/credentials/` 只有 browser-extension-relay.secret）⇒ **空殼 alias**。
+且 `openai-codex` provider **根本沒設定**（rev11 的說法成立）。
+
+**⇒ 真正要補的是「一把有餘額的跨廠 key」或「第二把不同帳號的 MiniMax key」，
+這需要 Linder 提供憑證，我無法自行取得。**
+
+---
+
+## ✅ 四、本輪已套用的改動（rev11 待辦 #8 完成）
+
+**`agents.defaults.modelPolicy.allow` 清理：15 項 → 7 項**，移除 8 個**無實體的死引用**：
+```
+死 provider（4）：minimax-cn/*, minimax-portal-cn/*   → 這兩個 provider 根本不存在於 models.providers
+死 model   （4）：openai/gpt-5.3-codex, openai/gpt-5.4-nano, openai/gpt-5.4,
+                    minimax/MiniMax-M2.7-highspeed    → provider 內無此 model id
+```
+- 手法：`openclaw config patch --file /tmp/allow-cleanup.json5 --dry-run` → 通過 → 正式套用
+- 結果：`config.patch write actor=cli changedPaths=agents.defaults.modelPolicy.allow`
+  → `config hot reload applied (agents.defaults.modelPolicy.allow)`（**無重啟**）
+- 驗收：`openclaw models list` 幻影模型由 15 筆降為 **7 筆真實模型**，
+  死引用殘留數 = 0；`fallback#1/#2` 標籤保留不變；`openclaw config validate` 無新增錯誤。
+- 影響：**純顯示層**，死引用原本只在 models list 出現（標示 "Auth: yes" 有誤導性），
+  沒有造成任何 policy 拒絕或 runtime error（policy 拒絕日誌全日 0 筆）。
+- 備份：`/tmp/openclaw.json.bak-heartbeat-20261204-050943`
+
+---
+
+## 📌 五、仍未修（依嚴重度重排）
+
+| # | 項目 | 嚴重度 | 需誰 |
+|---|---|---|---|
+| 1 | **跨廠備援實質 = 0**：openai key 餘額 0（已實測 429 credit_balance_exhausted）、oauth profile 空殼、minimax-portal 與 minimax 同桶 ⇒ **MiniMax 掛 = 全滅** | 🔴 **最高** | Linder（需提供有餘額的 key 或第二帳號） |
+| 2 | **drain 5s**：真正來源是 `/usr/lib/systemd/system/user@.service.d/timeout.conf`（root, TimeoutStopSec=5）⇒ 需 `systemctl edit user@1000` 設 TimeoutStopSec=330 | 🔴 高 | root |
+| 3 | **timesyncd NTP 出站不穩**（UDP 123 timeout）⇒ 復發時會再來一次 DNS storm（本次 13 次 clock change / 280 次 DNS 錯誤） | 🟠 中高 | root |
+| 4 | celesteela Discord 403（管理員給 ptcg bot 勾 View Channel 0x400；cron 本身 ce=0 正常，是投遞層問題） | 🟡 中 | Discord 管理員 |
+| 5 | gateway 4 項 service config issue（Node 版本歸屬 / Delegate=yes / KillMode=mixed / drain）——**注意 doctor 的建議路徑是錯的** | 🟡 中低 | Linder 跑 `openclaw doctor` |
+| 6 | `openai-codex` provider 未設定（allow 清理後已不在清單，但底層仍缺） | 🟢 低 | Linder |
+
+### ⭐ 關於 doctor 建議路徑的再次更正（rev11 更正 2 的佐證）
+`openclaw doctor` 本身反覆建議寫入
+`/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf`——
+**該路徑不存在，且寫那裡也無效**（gateway 實際由 system manager 的 `user@1000.service` 托管，
+不是 `~/.config/systemd/user/openclaw-gateway.service`，後者 ActiveState=inactive、MainPID=0）。
+rev10 與 mrmime 都是照抄 doctor 的錯誤建議才寫錯路徑。
+**正確做法**：`systemctl edit user@1000` → 設 `TimeoutStopSec=330`。
+
+---
+
+## 🔧 六、驗證過的查詢（rev12）
+```bash
+LOG=~/.openclaw/logs/openclaw-2026-12-04.log
+# ① ⭐⭐ 時間窗過濾（一定要用本地 +08:00 的 "time" 欄位，不是 _meta.date）
+grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:0[0-8]):' "$LOG" | grep -ac "<error-class>"
+# ② ⭐⭐ clock change ↔ DNS storm 的因果證據
+journalctl --since today | grep 'Clock change detected'
+journalctl -u systemd-timesyncd --since today | grep -i 'timed out'
+# ③ ⭐⭐ 真實 fallback 鏈（比翻 config 直觀，且反映實際生效）
+openclaw models list | grep -E 'default|fallback'
+# ④ ⭐⭐ 憑證「有沒有額度」要實測 /v1/responses（只測 /v1/models 會誤判為健康）
+curl -s -o /dev/null -w "%{http_code}\n" https://api.openai.com/v1/responses \
+  -H "Authorization: Bearer $(cat ~/.openclaw/secrets/openai-api-key.txt)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-5.4-mini","input":"OK","max_output_tokens":16}'
+# ⑤ ⭐ 死引用檢查（allow vs 實際 provider/model）
+python3 - <<'PY'
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+provs=c['models']['providers']
+for a in c['agents']['defaults']['modelPolicy']['allow']:
+    pv,mv=a.split('/',1)
+    if pv not in provs: print('DEAD-PROVIDER',a); continue
+    if mv not in [m['id'] for m in provs[pv].get('models',[])]: print('DEAD-MODEL',a)
+PY
+# ⑥ ⭐ gateway 真正由哪個 unit 托管（看 cgroup，不要看 user unit）
+cat /proc/$(pgrep -f 'openclaw/dist/index.js gateway'|head -1)/cgroup
+systemctl show user@1000.service -p TimeoutStopUSec
+# ⑦ 死引用清乾後的 models list 現況（7 筆）
+openclaw models list
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ 本輪動了 `agents.defaults.modelPolicy.allow` = **全機共用**但**純顯示層、無行為影響**（已驗證），
+  已備份。**plugins / provider / auth 層不可自行改**。
+- ❌ 其他 agent（charizard / roaringmoon / mrmime / celesteela / picturecat / greninja / gengar / flaaffy）的 job 屬跨 agent，**需 Linder 授權才動**。
+- ❌ 動 `openclaw.json` 的 plugin / provider / auth 層 = 全機影響，**需 Linder 授權**。
+- ❌ `/etc/systemd/system/`、`/usr/lib/systemd/system/` 需 root ⇒ 本機 `sudo -n` 需密碼，**我無法自行套用**。
+- ⚠️ 改 config 前先備份 `cp ~/.openclaw/openclaw.json /tmp/openclaw.json.bak.$(date +%Y%m%d-%H%M%S)`，
+  並用 `openclaw config patch --dry-run` 先驗證。

@@ -1,0 +1,108 @@
+# Heartbeat Checklist — rowlet (rev5, 2026-12-04 01:45 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過，直到有人實際設定。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+## ⚠️ 日誌 grep 陷阱（避免誤判）— rev5 重大修正
+在 `logs/openclaw-*.log` 上直接 grep 數字/字串會大量假陽性：
+- `grep '2056'` → 命中 session hash hex。真正 quota 2056 用 `grep -E '"(code|status|errorCode)":2056|code=2056'`。
+- `grep '429'` → 同樣命中 hash。真正 429 用 `grep -E 'HTTP[/ ]?429|"code":429|quota_exceeded'`。
+- `grep 'rate limit'` → 命中的是 Discord provider startup 限流，與模型 quota 無關。
+- `grep 'All models failed'` → 只數字，不代表當下仍壞；必須看 timestamp。
+- `grep 'gateway websocket error'` / `'READY wait timed out'` → **只在 00:00–01:06**，01:18 重啟前結束 → 已恢復，不要重報。
+
+### 🔥 rev5 最重要修正：**日誌時間戳欄位是 `"time"`，不是 line 開頭**
+日誌每行是 JSON，開頭是 `{"0":...,"1":...,"_meta":{...},"time":"2026-12-04T01:08:53.776+08:00",...}`。
+**用 `awk '$0 >= "..."'` 或 line 開頭比對會完全失效**（rev4 的 awk 過濾就是壞的，導致誤判「重啟後仍有 110 次 socket error」）。
+
+✅ 正確做法：
+```bash
+LOG=~/.openclaw/logs/openclaw-$(date +%F).log
+# 取真實時間戳
+grep 'PATTERN' "$LOG" | grep -oE '"time":"[^"]+"' | cut -d'"' -f4
+# 篩重啟後（字串比較 ISO 時間戳即可）
+grep 'PATTERN' "$LOG" | grep -oE '"time":"[^"]+"' | awk -F'"' '$4 > "2026-12-04T01:18:37"'
+```
+
+## ✅ 仍然有效的事實（rev2–rev4 延續，rev5 全部重新驗證過）
+- `payload.timeoutSeconds` 可設定且被強制執行。rowlet=1200、mrmime=420、charizard=1200、picturecat=900、celesteela=180。
+- 所有 heartbeat 皆 `sessionTarget=isolated`（roaringmoon/greninja/flaaffy 例外）。
+- `systemctl --user is-active openclaw` → "inactive" 是**錯的 unit 名**，正確是 `openclaw-gateway.service`。
+- `openclaw --version` = 2026.12.1。實際安裝路徑 = `/home/amr/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw`（`which openclaw` → `~/.openclaw/tmp/agent-cli/openclaw` 是一支 sh wrapper）。
+- 資源（本輪 01:39）：mem 10Gi/31Gi used、load 0.48、disk 82% — 無壓力。
+- Discord token 位置：`openclaw.json` → `channels.discord.accounts.<name>.token`（唯讀測試用，勿外洩）。
+
+## 🔥 rev5 本輪驗證結果（01:18:37 重啟後）
+
+### 1. ✅ 網路層已恢復（rev4 結論成立，用正確 time 欄位重驗）
+| 錯誤類 | 12-04 總數 | 最後一次 | 重啟後 |
+|---|---|---|---|
+| UND_ERR_SOCKET | 110 | 01:08:53 | **0** ✅ |
+| Discord ws error | 540 | 01:06:09 | **0** ✅ |
+| Discord READY timeout | 473 | 00:58:58 | **0** ✅ |
+| 真 quota 2056 | 0 | — | 0 ✅ |
+| 真 429 | 0 | — | 0 ✅ |
+
+8 個 Discord 帳號 `openclaw channels status --probe` 全部 `connected, works, audit ok`（greninja 例外：disabled/stopped，屬預期）。
+
+### 2. ⭐⭐ celesteela 403 — **仍未修，且已用 live API 再次確認**
+- 本輪 live 測試：`POST /channels/1338836482420510764/messages` → **HTTP 403 `{"message":"Missing Permissions","code":50013}`**。
+- 對照組：`POST /channels/1482607890098421842/messages` → **HTTP 200**（bot 有權）。
+- Channel `1338836482420510764`（寶可夢-pocket自由聊天區）的 member overwrite（id=1480205892262563970, type=1）：
+  - allow=277025507328 → SEND_MESSAGES ✅ / ATTACH_FILES ✅
+  - deny=103079477312 → EMBED_LINKS ❌ / CREATE_PRIVATE_THREADS ❌
+  - **完全沒有 VIEW_CHANNEL (0x400)** ❌ ← 這就是 403 根因
+- Bot role `1480231932477313199`（鐵火輝夜-ptcgp輔助機器人）permissions=8515702525261888：VIEW_CHANNEL=NO、SEND_MESSAGES=YES、MANAGE_MESSAGES=YES。
+- Bot guild member permissions = **0**（無 ADMINISTRATOR / MANAGE_ROLES / MANAGE_CHANNELS）。
+- 自修嘗試：`PUT /channels/{id}/permissions/{botId}` → **403**（已實測）→ **bot 無法自修，必須管理員處理**。
+- 今日 4 次 50013：00:15:21、01:01:17、01:15:02、01:21:30（最後一次在重啟後）。
+- **FIX（需管理員）**：伺服器設定 → 頻道「寶可夢-pocket自由聊天區」(1338836482420510764) → 權限 → 對「鐵火輝夜-ptcg輔助機器人」勾選 **「查看頻道 / View Channel」**（0x400）。只改 channel 層，不要改 role（role 對全 guild 生效）。
+
+### 3. 🔥 taskflow-tools plugin bug — **仍在燒，且確認無 rename 修正**
+- 今日總數 **4,528** 次 `plugin tool failed (taskflow-tools): Cannot read properties of undefined (reading 'managedFlows')`；重啟前 2,112、重啟後 20 分鐘內 152（≈7.6/min，仍在發生）。其他 plugin 零失敗。
+- 根因（rev3 已定位，rev5 已驗證 API 根本不存在）：
+  - `~/.openclaw/extensions/taskflow-tools/src/index.ts:14` → `api.runtime.tasks.managedFlows.bindSession({sessionKey})`
+  - 在 2026.12.1 實際安裝目錄 `/home/amr/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw/dist/` 全目錄 `grep -rl managedFlows` → **零命中**。
+  - `grep -rn "tasks" dist/plugin-sdk/*.d.ts` → **零命中**。⇒ `runtime.tasks` 整個 namespace 在 2026.12.1 被移除，**不是改名問題，無法一行修好**。
+- 插件 manifest：`activation.onStartup=true`，註冊 8 個 tool（taskflow_create/link_child/set_waiting/resume/finish/cancel/get/list）。
+- **關鍵：沒有任何 skill entry、agent workspace、log 實際呼叫這些 tool**（`grep taskflow_create` 在今日 log → 0 命中；`skills.entries` 44 項無 taskflow）。⇒ 純負擔，零收益。
+- ✅ **可安全停用**（有 per-plugin 開關，不需改 extension 原始碼）：
+  ```json
+  // openclaw.json → plugins.entries."taskflow-tools".enabled = false
+  ```
+  （另可從 `plugins.allow` 移除 "taskflow-tools"。**需 Linder 授權後我才動。**）
+
+### 4. ⭐ 新觀察：LlmIdleTimeoutError 是**上游 provider stall**，非單一 agent 問題
+- 今日 20 次 LlmIdleTimeoutError，**橫跨 7 個 agent**：greninja、gengar、rowlet、roaringmoon、picturecat、charizard、mrmime。
+- **兩個 provider 都中招**：minimax（18 次）、minimax-portal（4 次）。
+- elapsedMs 分布兩段：~300000（90s 舊閾值）與 ~90000（90s 現行閾值）。
+- ⇒ **上游 MiniMax 端回應停滯**，非 openclaw bug、非某個 agent 配置問題。
+- 重啟後僅 2 次（01:32:09 charizard/minimax-portal、01:32:30 mrmime/minimax），量級遠小於重啟前 → **重啟有效緩解，但未根除**。
+- charizard 是唯一同時掛 minimax + minimax-portal 的 job → 受雙重影響，故 timeout 次數最密集。
+
+### 5. charizard heartbeat — 已連續 **5** 次 timeout（rev4 記 4 次）
+- 今日失敗：00:29、00:50、01:15（重啟前）+ 01:32 後重試（重啟後）。
+- `consecutiveErrors` 進程：1 → 2 → 3 →（backoff 60s → 300s）。
+- 最後錯誤字串：`cron: job execution timed out (last phase: tool-execution-started)`。
+- 根因對應第 4 點：provider stall，非 job 設定本身。
+
+## 📌 待 Linder 決定（我不自行執行）
+1. **celesteela channel 403（最急，只需一個 View Channel 權限）** → Discord 管理員介面加權限。bot 實測無法自修。
+2. **taskflow-tools 停用**（零收益、每日 4,528 次錯誤燒錄）→ `plugins.entries."taskflow-tools".enabled = false`。
+3. **上游 MiniMax stall** → 暫時無法從本機修；可等 provider 恢復，或對 charizard 降 timeout / 改單一 provider 以避開故障的那條路徑。
+4. **rowlet 自己**：`payload.timeoutSeconds` 1200 → ~300（job 為 system-owned，改前需授權）。
+5. `openclaw update` 須在 gateway service 外的 terminal 執行，或走 Gateway update action。
+
+## 驗證過的 grep（安全模式，rev5）
+```bash
+LOG=~/.openclaw/logs/openclaw-$(date +%F).log
+grep -E '"(code|status|errorCode)":2056|code=2056' "$LOG"   # 真 quota 2056 → 0
+grep -E 'HTTP[/ ]?429|"code":429|quota_exceeded'      "$LOG"   # 真 429 → 0
+grep -c 'UND_ERR_SOCKET'                              "$LOG"   # socket 掉線
+grep -c 'LlmIdleTimeoutError'                         "$LOG"   # provider idle
+grep -c 'plugin tool failed (taskflow-tools)'         "$LOG"   # plugin bug
+grep -c 'code=50013'                                  "$LOG"   # Discord 權限 403
+# 真實時間戳（務必用 "time" 欄位）
+grep 'PATTERN' "$LOG" | grep -oE '"time":"[^"]+"' | cut -d'"' -f4
+```

@@ -1,0 +1,253 @@
+# Heartbeat Checklist — rowlet (rev14, 2026-12-04 06:15 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev14：拆開「429」這個混淆的錯誤類別 —— 發現**兩種完全不同的 429**，並**推翻 rev8 的「429 = in-flight 併發上限」**
+
+rev13 的結論（timeout 修復有效、跨產品備援解法明確）本輪全部複驗，**仍成立**。
+但本輪在複驗「429」時發現 rev8~rev13 一直把**兩種機制完全不同的 429 混為一談**，
+導致 root cause 判斷錯誤、把解法指向錯誤方向。本輪**修正**。
+
+本輪**無 config 改動**，但產出**一條可執行的解法**（見 §四）。
+
+---
+
+## ✅ 一、timeout 修復持續有效（04:19 → 06:08，連續 **109 分鐘**）
+
+時間窗方法論（沿用 rev12/rev13；log 的 `"time"` 欄位是 **+08:00 本地時間**）：
+
+```bash
+LOG=~/.openclaw/logs/openclaw-2026-12-04.log
+grep -aE '"time":"2026-12-04T0(4:[2-5][0-9]|5:[0-4][0-9]|06:0[0-9]):' "$LOG" > /tmp/w14.log
+```
+
+| error class | 全日累計 | **修復後窗口（04:19–06:08）** |
+|---|---|---|
+| `job execution timed out` | 62 | **0** |
+| `model-fetch] error` | 172 | **0** |
+| `UND_ERR_SOCKET` | 110 | **0** |
+| `EAI_AGAIN` | 98 | **0** |
+| `ECONNRESET` | 72 | **0** |
+| `LlmIdleTimeoutError` | 23 | **0** |
+| `credit_balance_exhausted` | 21 | **0** |
+
+（窗口內 299 筆 log 紀錄，非空樣本。）
+
+### 現況健康度（06:08 實測）
+- `System clock synchronized: yes`、NTP service active、DNS 解析 3 次全 **0.00s**
+- gateway `active`、MainPID=3367044、uptime 4h49m
+- load 0.55 / mem 11Gi of 31Gi / disk 83%
+- MiniMax 主端點 live probe ×3 全 **200**（1.16s / 1.96s / 2.31s）
+- rowlet heartbeat 近 4 次 **outcome=done**（04:10 / 04:40 / 05:11 / 05:45）
+
+### rev13 待辦複驗（全部仍成立，無迴歸）
+| 項目 | 結果 |
+|---|---|
+| allow 清理持久生效 | ✅ allow=7、死引用 **0**、providers=openai/minimax/minimax-portal |
+| provider timeoutSeconds | ✅ 三家皆 **300** |
+| celesteela Discord 403 | ✅ 已好（9 帳號中 8 個 `running, connected`，greninja 為刻意 disabled） |
+| openai key 餘額 | ❌ 仍 0：`/v1/responses` → **429 insufficient_quota**；`/v1/models` → **200**（只測 models 會誤判，rev13 提醒正確） |
+| timesyncd clock change | ✅ 仍停在 **13**（皆在 00:01–01:06，無新增） |
+| drain 5s | ❌ `user@1000.service TimeoutStopUSec=5s`；`/etc/systemd/system` 不可寫、`sudo -n` 需密碼 → 仍需 root |
+
+---
+
+## 🔥 二、**核心修正：429 有兩種，機制完全不同**
+
+rev8 的實驗結論是「**429 = in-flight 併發上限**（快拒 median 0.5s）」，rev9~rev13 都沿用這個說法。
+本輪把兩者拆開後發現 **rev8 的結論只對其中一種成立**。
+
+### 拆法：依 `elapsedMs` + `providerErrorType` 二分
+
+| | **族群 A：快拒** | **族群 B：慢拒** |
+|---|---|---|
+| `elapsedMs` | **< 3000ms**（median ~450ms） | **68,965 – 260,839ms**（69–261 秒） |
+| `providerErrorType` | `rate_limit_error`（87 筆） | **`overloaded_error`**（11 筆） |
+| `requestNumber` | 高（多為 **>100**，最高 148） | 低（**全部 ≤7**，多為 req#1） |
+| 上游 body | `Token Plan rate limit reached … (2062)` | 同 2062 家族，但上游標為 **overloaded** |
+| 觸發條件 | **同時在飛請求多**（多 agent 同時起跑 + OpenClaw 立即重試） | **零併發時也會發生**（見 §三） |
+| 性質 | 併發桶滿 | **上游排隊過載**（請求先被接受、排在隊列裡，最後被判定過載） |
+
+**驗算**：全日 strict 429 = **202 筆**（每筆 log double-write → 101 事件）
+⇒ 快拒 **90** 事件 + 慢拒 **11** 事件 = 101 ✅ 完全吻合，無第三類。
+
+> ⚠️ 教訓：**elapsedMs 是唯一可靠的分類特徵**。用 `awk '$3>=3000'` 比對會因「字串比較」
+> 而誤判（`"103264" >= "3000"` 在字串語意下不成立）——本輪第一次就跑錯，改用 Python 才對。
+> 同理，`grep -c` 會 double-count（日誌每事件寫兩行，rev5 已提過）。
+
+---
+
+## 🔥 三、**推翻 rev8 的「429 = in-flight 併發上限」（對族群 B）**
+
+rev8 的實驗證據是「30 並發 → 30/30 429」。本輪對 **11 個慢拒事件**逐一算
+「該事件 ±180 秒內同時在飛的其他 model-fetch 請求數」：
+
+| 時間 | provider | elapsedMs | ±180s 內總請求 | 其中 200 | 其中 429 |
+|---|---|---|---|---|---|
+| 00:02:08 | minimax | 227,707 | 2 | 0 | 1 |
+| 00:32:39 | minimax-portal | 128,010 | 2 | 0 | 2 |
+| 00:33:01 | minimax | 260,839 | 2 | 0 | 2 |
+| 02:02:25 | minimax | 81,674 | **1** | 0 | 1 |
+| 04:32:48 | minimax | 103,264 | **1** | 0 | 1 |
+| 05:01:53 | minimax | 112,633 | 2 | 0 | 2 |
+| 05:02:51 | minimax | 111,015 | 2 | 0 | 2 |
+| 05:31:18 | minimax | 68,965 | 3 | 0 | 3 |
+| 05:32:57 | minimax | 116,843 | 3 | 0 | 3 |
+| 05:32:58 | minimax | 94,733 | 3 | 0 | 3 |
+| **06:02:38** | **minimax-portal** | **124,970** | **1** | 0 | 1 |
+
+**關鍵**：族群 B 發生時，整個 ±180 秒窗口內**只有 1–3 個請求**，且**沒有一個 200**。
+⇒ **零併發情境下照樣發生** ⇒ **族群 B 不是併發桶造成的**。
+
+**族群 B 的真實樣貌**：請求送出去後上游**接受並排隊**，等待 69–261 秒後回 429 overloaded。
+⇒ 這是**上游排隊過載 / Token Plan 容量不足**，與本機併發無關。
+
+### 族群 B 分布（受影響 agent）
+`mrmime` 5、`rowlet` 2、`gengar` 2、`charizard` 1、`picturecat` 1
+⇒ 與 job 大小無關（mrmime 最多，但 picturecat/charizard 也有）。
+
+### 族群 B 的後果
+慢拒**沒有觸發 OpenClaw 的立即重試風暴**（`requestNumber` 只到 1–7），
+但**直接讓該 model request 失敗** ⇒ 該 agent run 可能就此失敗或卡住。
+例：06:02:38 mrmime `d7b0355b` 的 req#2 失敗後，該 session **再無任何 200**。
+
+### 對既有結論的影響（誠實更正）
+- ✅ rev8「配額桶 per-account、429 = 併發上限」→ **對族群 A 成立**，不變。
+- ❌ rev8~rev13 把 429 整體當併發問題 → **對族群 B 不成立**。
+  族群 B 的解法**不是**錯開排程或降併發，而是**升 Token Plan 容量 / 切 pay-as-you-go**。
+- ⚠️ **「降低同時在飛請求數」這條解法只解族群 A**，不能解族群 B。
+  這代表 rev8~rev13 一直把「真正的容量不足」誤標成「排程碰撞」，方向偏了。
+
+---
+
+## 🌟 四、**本輪產出的可執行解法**
+
+### 4.1 族群 A（併發桶滿）→ 已由 rev8 的實驗確立解法：降併發
+方法不變（錯開排程 / 升級方案 / 補跨廠備援）。本輪**沒有新東西**。
+
+### 4.2 族群 B（上游 overloaded / Token Plan 容量不足）→ **升 Token Plan 或切 pay-as-you-go**
+上游 body 原文（log 內 8 筆完整出現）：
+```
+429: {"error":{"message":"Token Plan rate limit reached: Upgrade your Token Plan
+       or switch to pay-as-you-go API usage. (2062)","type":"rate_limit_error"},
+       "request_id":"...","type":"error"}
+```
+⇒ **上游自己給的解法就是升級或切換計費**。這是**帳號層級**的動作，
+**不是**本機設定能修的 ⇒ 需 Linder 用 MiniMax 帳號處理。
+
+### 4.3 ⭐ 跨產品備援（rev13 §3.3 的解法）—— 仍是最高價值且仍待瀏覽器授權
+```bash
+# 需先停 gateway（models auth 為 offline-only），再由 Linder 在瀏覽器完成授權：
+openclaw models auth login --provider minimax-portal --method oauth --agent rowlet --force
+```
+理由不變：OAuth grant（scope 含 `group_id` = **Portal 訂閱制**，與 API key 的按量付費是**不同配額桶**）
+⇒ 可同時緩解族群 A 與族群 B。
+**本輪未執行**（無人值守時段不停 gateway；且需要人的瀏覽器授權）。
+
+### 4.4 附帶觀察：族群 B 的長等待會吃掉 cron 的 timeout 預算
+`elapsedMs` 最高 260,839ms（4.3 分鐘）——單次慢拒就吃掉 job timeout 的 1/4 到 1/2。
+⇒ rev11 定的 provider `timeoutSeconds=300` 對族群 B 恰好落在**危險邊界**（實測慢拒最大 261s）。
+若上游再加塞，可能直接變成 timeout-kill ⇒ **族群 B 頻率若上升，300 可能不夠，需再調**。
+（目前實測 11 次，最大 261s < 300s，尚未觸發；先觀察。）
+
+---
+
+## ✅ 五、cron job 現況（06:08 快照）
+
+- **今日已輪到且成功**：`ae91b967 每日 LLM Wiki 巡讀`(05:30) ok、`d7b0355b Jormungand`(04:00) ok、
+  `13ac4b5a 健康回報`(03:36) ok、`bcf270b8 Heartbeat(mrmime)` 04:15 **timeout→04:24 ok**（rev11 已記）、
+  `ffc90b7d charizard` ok、`c29eca0f gengar` ok(suppressed)、`3acd15c2 roaringmoon` ok(suppressed)、
+  `6525d155 picturecat` ok、`46242a4c celesteela` ok、`d4cd45bc discord-selfheal` ok、
+  `ca222989 系統維護` ok、`537bd0dd 轉錄監控` ok(suppressed)、`29c2d630 Gengar Cron Health` ok(suppressed)
+- **5 個 `error (Nx)` 仍是 12-03 的舊帳**（rev13 已核對）：今日陸續輪到者皆轉 ok
+  （`a72cb46b 每日 Agent×軟體開發` 06:10 即將輪到，`08b7c00b` 06:40，`58fe15dc 每日論文討論` 07:00，
+  `45ccf4e9 晨間情報` 08:00，`b37129c0 群體智能架構研究` 08:00）⇒ **這 5 個是今日迴歸驗收點**
+- **`bcf270b8 Heartbeat(mrmime)` 目前 `waiting`**：policy 顯示「Automation deferred while its agent is busy」
+  ⇒ 因 `d7b0355b Jormungand mrmime` 正在 running（該 agent 單例），**排隊機制正常運作，非故障**。
+
+---
+
+## 📌 六、仍未修（依嚴重度重排）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | **上游 Token Plan 容量不足**（族群 B：overloaded_error，11 次，69–261s 慢拒，零併發也發生） | 🔴 最高 | **Linder（帳號層）** | ⬆️ **本輪新分離出來的根因**，解法＝上游 body 直接寫明「升 Token Plan 或切 pay-as-you-go」 |
+| 2 | **跨產品備援 = 0**（openai 餘額 0；portal grant 與 API key 同桶且 refresh 已死） | 🔴 最高 | Linder | 不變，解法已明確（§4.3），待瀏覽器授權 |
+| 3 | **drain 5s**（`user@1000.service TimeoutStopUSec=5s`，來源 `/usr/lib/systemd/system/user@.service.d/timeout.conf`） | 🔴 高 | root | 不變。`systemctl edit user@1000` 設 `TimeoutStopSec=330`（doctor 建議路徑仍是錯的） |
+| 4 | **timesyncd NTP 出站不穩**（UDP 123 timeout）⇒ 復發時再來一次 DNS storm | 🟠 中高 | root | 不變（clock change 停在 13 無新增） |
+| 5 | gateway 4 項 service config issue（Node歸屬/Delegate=yes/KillMode=mixed/drain） | 🟡 中低 | Linder | 不變 |
+| 6 | `openai-codex` provider 底層缺憑證 | 🟢 低 | Linder | 不變（marker 空殼） |
+| 7 | provider `timeoutSeconds=300` 對族群 B 貼邊（實測最大 261s） | 🟡 待觀察 | — | **新增觀察項**，族群 B 頻率若上升需再調 |
+
+---
+
+## 🔧 七、本輪驗證過的查詢
+
+```bash
+# ① ⭐⭐⭐ 429 二分（族群 A vs 族群 B）—— 本輪核心
+#    注意：不要用 awk 做字串比較，要用 Python
+python3 - <<'PY'
+import json,re,collections
+LOG='/home/amr/.openclaw/logs/openclaw-2026-12-04.log'
+slow=collections.Counter(); fast=collections.Counter(); et=collections.Counter()
+for l in open(LOG,errors='ignore'):
+    if 'status=429' not in l: continue
+    try: d=json.loads(l)
+    except: continue
+    m=str(d.get('message',''))
+    mm=re.search(r'status=429 elapsedMs=(\d+)',m)
+    if not mm: continue
+    e=re.search(r'providerErrorType":"(\w+)"',str(d.get('1','')))
+    if e: et[e.group(1)]+=1
+    a=re.search(r'sessionKey="agent:([a-z]+)',m)
+    (slow if int(mm.group(1))>=30000 else fast)[a.group(1) if a else '?']+=1
+print("SLOW",dict(slow)); print("FAST",dict(fast)); print("errorType",dict(et))
+PY
+
+# ② ⭐⭐⭐ 族群 B 的併發視窗分析（推翻 rev8 的關鍵證據）
+#    對每個慢拒，算 ±180s 內同時在飛的 model-fetch 數 → 結果只有 1–3 個，且 0 個 200
+
+# ③ ⭐⭐ ⭐ 429 upstream body 原文
+grep -ao 'rate limit reached: Upgrade your Token Plan[^"]\{0,160\}' ~/.openclaw/logs/openclaw-2026-12-04.log
+
+# ④ ⭐⭐ errorType 分類
+grep -ao 'providerErrorType":"[a-z_]*"' ~/.openclaw/logs/openclaw-2026-12-04.log | sort | uniq -c
+#   → 87 rate_limit_error / 11 overloaded_error
+
+# ⑤ ⭐⭐ openai 餘額（陷阱：只測 /v1/models 會誤判）
+KEY=$(cat ~/.openclaw/secrets/openai-api-key.txt | tr -d '\n\r"')
+curl -s -m 25 -w '\nHTTP=%{http_code}\n' https://api.openai.com/v1/responses \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"model":"gpt-5.4-mini","input":"hi","max_output_tokens":16}'
+# → 429 insufficient_quota（/v1/models 仍 200）
+
+# ⑥ ⭐⭐ 死引用與 timeout 複驗
+python3 - <<'PY'
+import json,os
+c=json.load(open(os.path.expanduser('~/.openclaw/openclaw.json')))
+provs=c['models']['providers']
+for a in c['agents']['defaults']['modelPolicy']['allow']:
+    pv,mv=a.split('/',1)
+    if pv not in provs or mv not in [m['id'] for m in provs[pv].get('models',[])]: print('DEAD',a)
+print('timeoutSeconds',{k:v.get('timeoutSeconds') for k,v in provs.items()})
+PY
+
+# ⑦ ⭐ timesyncd / drain 複驗
+journalctl -u systemd-resolved --since "2026-12-04 00:00" --no-pager | grep -c "Clock change detected"  # 13
+systemctl show user@1000.service -p TimeoutStopUSec --value                                       # 5s
+
+# ⑧ ⭐ cron 現況
+openclaw cron list
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）**的 job payload。
+- ⚠️ `agents.defaults.modelPolicy.allow` = 全機共用但純顯示層（rev12 已驗證無行為影響）。
+- ❌ **plugins / provider / auth 層不可自行改**。本輪**未做任何 config 改動**，
+  所有 credential 操作皆為**唯讀探測**。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ 升級 MiniMax Token Plan ＝ 帳號/計費層動作 ⇒ **需 Linder 親自處理**，agent 不可代勞。
