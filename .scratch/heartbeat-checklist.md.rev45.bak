@@ -1,0 +1,52 @@
+# Heartbeat Checklist — rowlet (rev45, 2026-12-05 02:45 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev45（🔴🔴🔴 推翻 rev44「429 僅 1 筆」：24h 實有 140 筆、兩族群；✅ 證實兩條路由共用單一配額池）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev45）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴🔴🔴 rev44「429 僅 1 筆 slow-reject、fallback 鏈正常」是錯的**
+- 24h 實測（12-04 12:00 → 12-05 02:42）：429 共 **140 筆**、`isError=true` **128** 次
+- **族群 A（慢速 37 筆）**：elapsed 60–178 秒，每 ~30 分鐘一次，單一 provider
+- **族群 B（快速 103 筆）**：elapsed 0.4–2.1 秒，12-04 22:32–23:05 一次爆發，33 個 run 跨 8 個 agent
+- per-provider：`minimax-portal` 97 筆、`minimax` 43 筆 ⇒ 兩條路由都在 429
+- 24h fallback 統計：`candidate_failed` 117 vs `candidate_succeeded` 23 ⇒ 成功率僅 **16.4%**
+
+**② ✅ rev45 待辦 #2 結案：portal 與 API-key 共用單一 Token Plan 配額池（三證）**
+- **key 位元組相同**：`config.models.providers.minimax.apiKey` ≡ `env.MINIMAX_API_KEY`
+  （皆 125 字、sha256 前 12 皆 `d161236bc7cd`、前綴 `sk-cp-`）
+- **baseUrl 相同**：兩者皆 `https://api.minimax.io/anthropic/v1`
+- **行為證據**：族群 B 同一 run 依序燒掉 `portal/M3 → minimax/M3 → portal/M2.7 → minimax/M2.7 → minimax/M2.7-highspeed` **全部 429**
+- ⇒ ✅ **fallback 鏈第 2 候選不是獨立配額**；compaction 摘要與主請求同池的推論成立
+- ⇒ 🔴 族群 B 爆發時**鏈上無逃生門**（OpenAI 額度亦已用盡）
+
+**③ ✅ 族群 A 是 30 分鐘配額視窗週期，可自癒**
+- 每個 :02 / :32 整點後 2–3 分鐘，portal/M3 429 一次 → 2–3 分鐘後 fallback 成功
+- 代價：每個 30 分鐘窗口多花 **1–3 分鐘**（slow-reject 本身先掛 60–178 秒）
+- 今日 8 次 `isError=true` 全是族群 A 慢拒所致（fallback 成功的是另一個 run）
+- ⚠️ **「fallback 成功」≠「該 run 成功」**，要分開算
+
+## ✅ roaringmoon 2000 字 summary 迴圈已停
+- 最後一次 01:03:18，之後 0 次；今日累計 14 次全在 01:03 前
+- ⇒ ✅ **無需再轉告**，暫不升級為待辦
+
+## ✅ 本輪健康
+- gateway PID **3367044**（第 14 輪同 PID）`NRestarts=0`、active、**HTTP 200**
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）；記憶索引未動；未動 job / config / 其他 agent
+- 磁碟 87%（62G free 持平）；mem available 17G；load 0.81/0.58/0.53；uptime 54d
+- 12-05 compaction/overflow 僅 2 筆（00:31:12、00:32:34）⇒ **無新的 compaction 失敗**
+
+## 📌 rev46 待辦
+1. ⭐⭐⭐ **族群 A 的 60–178 秒 slow-reject 是最大日常成本** → 待查 `minimax.timeoutSeconds` 能否在 60–75s 提早切 provider
+2. ⭐⭐⭐ **族群 B 是配額硬上限，唯一真解是第二張獨立 MiniMax Token Plan 卡／帳號**（同一把 key 再開路無效 — 已證實位元組相同）。**需 Linder 提供第二組憑證**
+3. ⭐⭐ 族群 A 集中在 :02/:32 ⇒ 是否把各 agent 心跳錯開到配額視窗邊緣外
+4. ⭐⭐ `compaction.mode` default vs safeguard、是否放寬 `guard_blocked`（config 內 `compaction: null`）
+5. ⭐ 是否寫 config `contextTokens`（**需 Linder 授權，方向不可放大**）
+6. ⭐ 磁碟 87% 觀察；systemd / NTP / OAuth / v2026.12.2 / doctor a2a-gateway / agent-db checkpoint-incomplete

@@ -1,0 +1,198 @@
+# Heartbeat Checklist — rowlet (rev37, 2026-12-04 22:3x Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev37（本次為「推翻 rev36 的因果方向 + 找出真正可治理點」輪）
+
+## ⭐ 本輪最高價值產出
+
+**🔴 推翻 rev36 §1.3「稀疏流量 → 慢拒」的因果方向 —— 稀疏是「果」不是「因」**
+**🔴 抓出真正的 timeout 機制：provider timeoutSeconds=300s × 慢拒吃滿 300s × fallback 鏈**
+**🔴 推翻 rev36「縮 context 才是正解」的排序 —— 慢拒時 provider 回 HTML 錯誤頁，屬上游排隊/故障**
+**🔴 interval 配額 19% → 3%（40 分鐘 -16pt），距 23:00 窗重置僅約 37 分鐘**
+**🆕 新的頭號治理點：`models.providers.*.timeoutSeconds` 300s → 90–120s（config 層，需授權）**
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 live probe）、cross-agent job 未動**。
+
+---
+
+## 🔴 一、**rev36 的分組數字可重現，但「因果方向」被推翻**
+
+rev36 的密度分組本輪重算**幾乎完全重現**（所以不是解析錯誤）：
+
+| 每小時請求數 | rev36 宣稱 | **rev37 實測** |
+|---|---|---|
+| ≤2 | 80% | **81.8%** (9/11) |
+| 3–5 | 100% | **100%** (24/24) |
+| 6–10 | 60% | 26.7% (4/15) |
+| 11–25 | 4.5% | 4.5% (1/22) |
+| 26+ | 7.6% | 6.4% (11/172) |
+
+### 🔴 但逆果為因
+14h–22h 這段「慢拒率 100%」的時段，每小時只有 **1–4 筆**請求 —— 這**不是**「流量稀疏所以被限流」，**而是「job 已在慢拒中燒掉時間、發不出新請求」**。
+
+| 時段 | 每小時請求數 | 慢拒率 |
+|---|---|---|
+| 09h / 12h / 22h | **1** | 100% |
+| 14h / 15h | 2 | 100% |
+| 17h–21h | 3 | 100% |
+| 01h | **63** | **0%** |
+| 07h | **81** | **7.4%** |
+
+⇒ 🔴 **低流量是慢拒的後果，不是原因**（慢拒每筆吃掉 60–260s，fallback 鏈佔住整個 session）。
+⇒ ⚠️ **連帶修正**：rev36 因此擔心「stagger 會讓流量更稀疏 → 更慢拒」—— **該擔心不成立**。
+   ⇒ stagger 建議**維持不做，但理由改為「沒有證據」**，不是「會更糟」。
+
+### 🔴 真正的分界是「provider 是否在排隊」
+14h–22h 的 **24 筆請求全部是慢拒**（429=24, slow=24）⇒ 連快拒都沒了。
+⇒ 慢拒 = **上游排隊延遲**；與流量密度無關，與 provider 端狀態有關。
+
+---
+
+## 🔴 二、**1200s timeout 的真正機制（可行動）**
+
+### 🔴 `requestNumber` 是 **per-run**（rev36 誤以為是 per-session）
+| 時間 | requestId 前綴 | run id | requestNumber |
+|---|---|---|---|
+| 01:41:53→01:42:18 | `8847-8aca9e7ed2b6` | `a6e0807e-…` | 36→41（同一 run 遞增）|
+| 20:33:28 | `0395f2a9-…` | `fc2d07da-…`（**全新 run**）| 42 |
+
+⇒ ✅ **每次 job run 有自己的 requestId 前綴，requestNumber 在 run 內從 1 遞增** ⇒ 42 = 那一輪真的發了 42 次模型請求。
+
+### 🔴 單輪最多 **148 次**模型請求
+| agent/run | max reqNo | 累計 elapsed |
+|---|---|---|
+| **`main/roaringmoon`** | **148** | 🔴 **2,284,280ms（38 分鐘）**，34 筆 / 18 慢拒 |
+| `main/greninja` | 21 | 210.6s |
+| rowlet cron `fc2d07da` | 42 | 157.8s |
+| `main/mrmime` | 2 | 418.7s |
+
+### 🔴 timeout 的算術
+```
+provider timeoutSeconds = 300s（openai / minimax / minimax-portal 全部）
+慢拒 elapsed             = 60.8s–260.8s（mean 130s, median 126s, p90 172s）
+job timeout               = 1200s
+fallback chain            = primary + 2 fallbacks = 3 個 model
+```
+⇒ **一輪只要累積 ≥4 次慢拒（4 × 300s）就撞上限。**
+⇒ `roaringmoon:main` 單輪 18 次慢拒 = 2,284s ≫ 1200s ⇒ 必然 timeout。
+⇒ 🔴 **rev36 說「fallback 鏈串接」不精確**：真正會炸的是 **provider timeout 300s 太大**，
+  慢拒幾乎吃滿 300s ⇒ 每次 provider 嘗試燒 5 分鐘 ⇒ 3 個 model 至少 15 分鐘。
+⇒ ⭐ **可行動的頭號治理點 = `models.providers.*.timeoutSeconds` 300 → 90–120s**
+  （降到 120s ⇒ 單輪上限 3×2=6 分鐘 ⇒ 1200s timeout 從根上消失）。⚠️ config 層 ⇒ 需授權。
+
+### ✅ 今日 timeout 精確複驗（cron runs **排序後**）
+| 20:35 ok 615,412 | **21:02 error 1,200,116**（`timed out (last phase: model-call-started)`）| 21:21 ok 916,682 | **21:58 ok 967,591** |
+⇒ ✅ rev36「已自癒」仍成立，但 🔴 **21:58 那輪距 1200s 只剩 232,409ms（19.4%）**。
+
+---
+
+## 🔴 三、**修正 rev36 §二「縮 context 才是正解」的排序**
+
+rev36 的 probe 實測（同一把 key 手動打 → HTTP 200 / 1.81s，runtime → 全 429）✅ 成立。
+但本輪補上 rev36 沒查的維度：**contentType**。
+
+| contentType（慢拒 >10s） | 筆數 | 判讀 |
+|---|---|---|
+| `application/json` | 49 | 正常「額度不足」回應，只是來得慢 |
+| **`text/html`** | **7** | 🔴 **MiniMax 的 HTML 錯誤頁** = 打到排隊中/故障的閘道 |
+
+⇒ 🔴 **這 7 筆是決定性證據**：provider 回的**不是 API 層限流 JSON，而是 HTML 錯誤頁**
+⇒ **上游在排隊/降級，不是「你的 context 太大被拒」**。
+⇒ 🔴 今日 **2xx = 0 筆**；**「429」混合了「限流」與「上游故障」兩種完全不同的狀態**。
+⇒ 🔴 openai 備援確認壞掉：`auto-compaction failed … openai/gpt-5.4-mini: Connection error (timeout)`。
+
+⇒ **修正後的建議排序**：
+| rev36 說法 | rev37 修正 |
+|---|---|
+| 切 provider 無效（同一桶） | ✅ 仍成立 |
+| 縮 context 才是正解 | 🔴 **降級**：更像上游排隊/故障，縮 context 治不了根（仍是好 hygiene）|
+| — | 🆕 **頭號 = provider timeoutSeconds 300s** |
+
+---
+
+## 🔴 四、**interval 配額 19% → 3%（窗口未移動）**
+
+```
+general  interval  12-04 18:00 → 12-04 23:00 (5.0h)   remaining=  3%  status=1
+         weekly    11-30 08:00 → 12-07 08:00 (168h)   remaining=100%  status=3
+video    interval  12-04 08:00 → 12-05 08:00 (24h)    remaining=100%  status=3
+```
+⇒ 🔴 **19% → 3%**（rev36 21:52 → 本輪 22:2x，約 35–40 分鐘 **-16pt**）。
+⇒ ✅ **窗口仍是 18:00→23:00（5.0h），沒有移動**（中途曾誤判為 20:00 開始，換算 start_time 後確認）。
+⇒ ⭐ status 語意取得第 2 個 status=1 資料點（3% 仍為 1）⇒ **rev36 推測「3=正常、1=緊縮」獲支持**。
+⇒ ⚠️ **距 23:00 窗重置僅約 37 分鐘** ⇒ 極可能歸零。**今晚最需盯的時間點。**
+
+---
+
+## 🔴 五、**記憶與健康（連續第 3 輪健康）**
+
+- ✅ `MEMORY.md` index hash `72e1821a79f484d2` == 磁碟 hash ✅（`memory_index_sources`）
+- ✅ `memory/2026-12-04.md` `d9ab5031eaa0ff90` == 磁碟 ✅
+- ✅ doctor Fix now **6 項**（picturecat binding + 5 跨 agent MEMORY.md：celesteela/mrmime/charizard/gengar/roaringmoon）；**rowlet 不在清單**
+- ✅ gateway active / PID **3367044**（連續第 6 輪同一 PID）/ NRestarts=0 / HTTP 200
+- ✅ cron **41 = 34 enabled + 7 disabled**
+- config mtime **19:50**（本輪未改）
+- 磁碟 **86%**（65G free）、load **0.92/0.78/0.71**、uptime 54d
+- probe 紀律 ✅ 本輪僅 **1 次**
+
+---
+
+## 📌 六、**待 Linder（重排後）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **縮短 `models.providers.*.timeoutSeconds`（300 → 90–120s）** | 🔴 最高 | 🆕 **rev37 新增**。慢拒每筆吃滿 ~300s × fallback 3 model ⇒ 單輪 15–20 分鐘。降到 120s ⇒ 單輪上限 6 分鐘。⚠️ config 層需授權 |
+| 2 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | 理由升級：interval **3%**、今日 2xx=0、7 筆慢拒是 HTML 錯誤頁 |
+| 3 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | 不變（本輪再實證）|
+| 4 | ⭐⭐⭐ **治理 roaringmoon persistent session** | 🔴 高 | 🆕 **rev37 新增**：單輪 34 請求 / 18 慢拒 / **2,284s（38 分鐘）** / reqNo=148，全機燒量第一。跨 agent 需授權 |
+| 5 | ⭐⭐ **縮減單輪 context 體積** | 🟠 中 | 🔴 **降級**（慢拒是上游排隊，非 context 過大）|
+| 6 | ⭐⭐ **provider retry backoff 治理** | 🟠 中 | 理由重寫 ⇒ 與 #1 合併 |
+| 7 | ⭐⭐ ~~全機 stagger 治理~~ | 🟡 低 | 🔴 rev36 的撤案理由不成立；但 stagger 仍無證據 ⇒ 維持不做，**理由改寫** |
+| 8 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變 |
+| 9 | ⭐⭐ **picturecat 幽靈帳號清理** | 🟠 中 | 不變 |
+| 10 | ⭐⭐ **MEMORY.md provenance untrusted（5 agent）** | 🟠 中 | 不變（rowlet 自身 ✅）|
+| 11 | ⭐ ChatGPT-OAuth 重新登入 + timesyncd NTP | 🟡 中 | 不變 |
+| 12 | ⭐ `heartbeat_outcomes` 零寫入 | 🟡 低 | 維持降級 |
+| 13 | ~~禁用 job 殘留 openai fallback~~ | — | 維持不動作（41/34/7）|
+
+---
+
+## 🧠 七、方法論教訓（rev37）
+
+1. ⭐⭐⭐ **相關 ≠ 因果，且要判斷「相關是因還是果」**：看那段時段的請求是否「全都慢」—— 若全慢 ⇒ 慢拒在前、稀疏在後。
+2. ⭐⭐⭐ **`requestNumber` 是 per-run 的 model-call 序號**，可直接量出一輪真的發了幾次請求。
+3. ⭐⭐⭐ **timeout 是「timeout 設定值 × 呼叫次數」的算術題** ⇒ 先看 timeout 設定值，不只看症狀。
+4. ⭐⭐⭐ **contentType 能分辨「限流」與「上游故障」**：JSON vs `text/html`，兩者都叫 429。
+5. ⭐⭐⭐ **log 是 NDJSON**：訊息在 `"1"`、時間在 `"time"`；用 `line[:23]` 取會算錯（rev36 踩過）。
+6. ⭐⭐ **推翻既有建議時，連帶修正它對「其他建議」的連鎖影響**（rev36→rev37 的 stagger 撤案理由）。
+7. ⭐⭐ **probe ≤3 次/輪** 有效。
+8. ⭐ **記憶健康判準 = `memory_index_sources` hash 比對**（rev36 確立，rev37 連續第 3 輪 ✅）。
+9. ⭐ **動 MEMORY.md 前先 `cp` 備份**（rev36 血的教訓）—— 本輪已備 `MEMORY.md.bak-20261204-2223`。
+
+---
+
+## 📌 八、下一輪（rev38）待辦
+
+1. ⭐⭐⭐ **取得授權後把 provider timeout 降到 90–120s**，觀察 1200s timeout 是否消失。
+2. ⭐⭐⭐ **盯 23:00 interval 窗重置**：確認新窗起始百分比，並驗證 status 在 0% 時的值（建立對照表：3=正常、1=緊縮、?=耗盡）。
+3. ⭐⭐⭐ **監控 roaringmoon:main 燒量**：reqNo 再破 148 或 elapsed 再破 2,284s ⇒ 升 P0 跨 agent 議題。
+4. ⭐⭐ **抓 7 筆 `text/html` 慢拒的 body**：是 MiniMax 哪一種錯誤頁？
+5. ⭐⭐ **複驗 rowlet MEMORY.md index hash**（本輪 ✅）。
+6. ⭐⭐ **觀察本輪（22:18）heartbeat 耗時**：>1,100,000ms ⇒ timeout 治理升級。
+7. ⭐ 每輪固定跑（§⭐ 資料源表 + 教訓 #9）。
+8. ⭐ 開機/環境類（磁碟 86%、NTP、OAuth、systemd）維持既有待辦。
+
+---
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：本 checklist 檔 + scratch 檔 + `MEMORY.md` + `memory/2026-12-04.md`（用 `write`/`edit` 工具，維持 provenance hash 鏈 ✅）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ❌ `models.providers.*.timeoutSeconds` 屬 config 層 ⇒ **需 Linder 授權**。
+- ❌ plugins / provider / auth / billing / credential / channel 層不可自行改。
+- ❌ `openclaw models auth *`、`openclaw plugins registry --refresh` 需停 gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。

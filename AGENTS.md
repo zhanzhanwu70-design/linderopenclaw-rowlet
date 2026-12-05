@@ -170,18 +170,25 @@ Skills are shared. Your setup is yours. Keeping them apart means you can update 
 
 Add whatever helps you do your job. This is your cheat sheet.
 -e 
-## Local Whisper.cpp Transcription
+## Local Transcription (faster-whisper + CUDA)
 
 本機轉錄已實作，不用 OpenAI Whisper API、不上傳音檔。
 
-- Source: `/home/amr/.openclaw/local/whisper.cpp`
-- Model: `/home/amr/.openclaw/local/whisper.cpp/models/ggml-small.bin`
-- Portable toolchain: `/home/amr/.openclaw/local/toolchain`（CMake + Ninja + Zig，免 root）
-- Build/rebuild: `/home/amr/.openclaw/local/bin/build-whispercpp`
-- Single/batch audio: `/home/amr/.openclaw/local/bin/whispercpp-transcribe <wav-or-dir>`
-- YouTube audio + transcript: `/home/amr/.openclaw/local/bin/youtube-whispercpp-transcribe <youtube-url> [output-dir]`
+> ⚠️ 2026-12-05 更新：舊的 `whispercpp` / `local/whisper.cpp` 樹（source、build、toolchain、models）已從磁碟移除，
+> `local/bin/build-whispercpp` 與 `local/bin/youtube-whispercpp-transcribe` **均已不存在**。下方為舊文件，勿再依賴。
 
-Wrapper 預設使用 `-ng -nfa` CPU-only / no flash-attn，因為 dynamic/shared build 曾在 model load 後 `free(): invalid pointer`；目前 static build smoke test OK。
+實際運作路徑是 **faster-whisper 1.2.1 + CUDA**（RTX 3050）：
+
+- Engine: `faster-whisper` 1.2.1（ctranslate2），模型 `Systran--faster-whisper-small`（HF cache，`local_files_only=True`）
+- 實作腳本：`/home/amr/.openclaw/skills/video-processing/scripts/transcribe.py`
+- 薄殼 wrapper：`/home/amr/.openclaw/local/bin/whispercpp-transcribe <wav-or-dir>` → 實際 exec 上面的 transcribe.py
+  （wrapper 會自動把 nvidia.cublas/cudnn lib 目錄注入 `LD_LIBRARY_PATH`）
+- 參數：`--model small`（預設）、`--language`、`--no-gpu`（CPU int8 fallback）、`--output-whole`（含秒數時間軸）
+- YouTube 取音＋轉錄：改用 skill `youtube-whisper-transcript`（含 yt-dlp 下載流程），不再是 `local/bin/youtube-whispercpp-transcribe`
+- 相關 skills：`video-processing`、`youtube-whisper-transcript`、`video-frame-analyzer`
+
+模型 binary 現存於 `workspace-rowlet/ggml-small.bin`（466M）與 `backups/excluded-large-files/rowlet/ggml-small.bin`，
+兩者 md5 相同（`e428ac3ab827de7b1a37328101eaf1ea`）= 真重複，可回收一份。
 
 ## API Key Reading
 

@@ -1,0 +1,1 @@
+rev31 keep-alive 19:48 — taskflow-tools fixed (allow cleaned, 2736→0 err); flaaffy anchor root-caused via source code (bit-exact recompute, k=50, next=2027-02-03 13:56, never ran); rev30 'CLI in 61d is wrong' RETRACTED. Details: memory/2026-12-04.md + MEMORY.md rev31

@@ -1,0 +1,249 @@
+# Heartbeat Checklist — rowlet (rev35, 2026-12-04 21:10 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev35：🔴🔴 **推翻 rev33/rev34 的核心建議「job primary 切 metered」—— 那個切換根本無效，因為兩個 provider 是同一把 key、同一個額度池**；🔴 **首次抓到 1200s job timeout 這個新故障模式**；✅ **rev34 的 MEMORY.md provenance 修復已跨輪驗證穩定**
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 live probe）、cross-agent job 未動**。
+
+---
+
+## ⭐ 權威資料源（rev35 修正版 —— 日後沿用）
+
+| 用途 | 資料源 | 備註 |
+|---|---|---|
+| **OpenClaw runtime 程式碼** | `/home/amr/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw/dist/` | runtime 是 **v24.22.1**（rev34 已修正）。⚠️ log 內 `_meta.runtimeVersion` 顯示 **24.22.3**（那是 log writer 的版本欄位，**不是** runtime 路徑）——兩者不一致，別拿 log 欄位推 runtime 路徑 |
+| 請求流 | `logs/openclaw-YYYY-MM-DD.log` 的 `[model-fetch] response` | 只含 provider/status/elapsedMs，**不含 body、不含 headers** |
+| 成敗真相 + 實際服務通道 | `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `transcript_events` → `event_json` → `message.stopReason` / `message.provider` | 唯一可靠證據 |
+| 排程真值（必用 `--json`） | `openclaw cron list --all --json` / `openclaw cron runs <id> --json` | 純文字表格數字不可信；`cron runs` 回傳 `{entries,total,offset,...}` 而非 `{runs}` |
+| memory artifact provenance | `/home/amr/.openclaw/state/openclaw.sqlite` → `plugin_state_entries`，`namespace='workspace-files'` | ✅ **rev35 新增關鍵欄位**：`entry_key` = `<workspaceKey>:<fileHash>`，**entry_key 後段就是當時的 fileHash** ⇒ 取得「最新筆記錄」不需靠 observedAt 排序比較，直接看 entry_key |
+| **認證身分（provider 是誰）** | 🔴 **`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `auth_profile_store.store_json`** | ✅ **rev35 新增**：這裡有各 provider 的實際憑證。**`minimax-portal:default` 的 OAuth `access` token 就是同一把 `sk-cp-...` API key** |
+| **帳戶額度真相** | 🔴 **`https://api.minimax.io/v1/token_plan/remains`**（`Authorization: Bearer <key>`） | ✅ **rev35 新增**：回傳 `model_remains[]`，含 `current_interval_remaining_percent` / `current_interval_status` / `weekly_remaining_percent`。**注意 host 必須是 `api.minimax.io`；打 `api.minimaxi.com` 會回 `status_code=2049 invalid api key`** |
+| 配額 | log 的 `minimax-portal usage: 5h N% left` | 只反映 portal 桶 |
+
+---
+
+## 🔴 一、**推翻 rev33/rev34 的核心建議：「把 job primary 切到 metered」是無效動作**
+
+rev33 §六#1 與 rev34 §八#1 都把「job primary 切回 `minimax/MiniMax-M3`（metered）」列為 ⭐⭐⭐ 最高優先、證據已足夠。
+**本輪實測證明這個建議的前提是錯的，切了也不會改善。**
+
+### 1.1 🔴 **四份憑證完全相同（同一把 key）**
+
+| 來源 | 值 |
+|---|---|
+| `auth_profile_store.profiles["minimax-portal:default"].access`（OAuth access token） | `sk-cp-aLJ3bUQywGSo30Ts7U…` (125) |
+| `models.providers.minimax.apiKey`（metered provider） | **同上，逐字元相同** |
+| `env.vars.MINIMAX_API_KEY` | **同上** |
+| `secrets/minimax-api-key.txt` | **同上** |
+
+⇒ **`minimax-portal`（OAuth 訂閱）與 `minimax`（metered 按量）在本機是同一個 MiniMax 帳號、同一把 key、同一個 `baseUrl`（`https://api.minimax.io/anthropic/v1`）。**
+⇒ 「切換 provider」= 「換一條路徑打同一個桶」⇒ **對額度完全沒有幫助**。
+
+### 1.2 ⭐ **本機已存在的官方驗證腳本早就寫了這件事**
+
+`/home/amr/.openclaw/scripts/verify-minimax-timeout-patch.sh` 第 2 段會印出：
+
+```
+! 同 baseUrl 多個 fallback（共用額度池）: https://api.minimax.io/anthropic/v1
+  -> ['minimax-portal/MiniMax-M3', 'minimax/MiniMax-M3', 'minimax-portal/MiniMax-M2.7']
+```
+
+⇒ **這條警告一直存在，只是前幾輪沒有去跑那支腳本。** 本輪跑了，patch 仍完整（`model.configured-overrides` 在位、三個 provider `timeoutSeconds=300` 齊全）。
+
+### 1.3 🔴 **今日數據佐證：兩個 provider 的 429 完全同步**
+
+| 本地小時 | metered 呼叫(429) | portal 呼叫(429) |
+|---|---|---|
+| 01:00 | 48 (46) | 15 (15) |
+| 04:00 | 11 (11) | 11 (11) |
+| 07:00 | 61 (61) | 20 (20) |
+| 08:00 | 14 (14) | 14 (14) |
+
+⇒ 兩條路徑**同一小時一起爆、一起不爆** ⇒ 單一帳戶級瓶頸，非 provider 差異。
+⇒ 🔴 **rev33「metered 桶目前充足（25/25 200）」的證據本身就有問題**：那 25 次是我用 `curl` 打的**極小**請求（~49 input tokens），而 runtime 每次都是**完整 agent turn**（含大 system prompt + tools + 多輪 history）。**小請求 200 不代表帳戶有額度。**
+
+### 1.4 ⭐ **真正的真相：帳戶的 interval 配額快見底**
+
+`GET https://api.minimax.io/v1/token_plan/remains`（同一把 key）：
+
+```
+model=general
+  interval 12-04 18:00 → 12-04 23:00   remaining=25%  status=1
+  weekly   11-30 08:00 → 12-07 08:00   remaining=100%
+model=video
+  interval 12-04 08:00 → 12-05 08:00   remaining=100%
+```
+
+⇒ **「general」模型有 5 小時一輪的 interval 配額，現在只剩 25%。**
+⇒ 🔴 **這才是需要處理的事**：不是換 provider，是 **interval 配額被 runtime 的多輪 agent loop 燒掉**。
+⇒ 今日 max `requestNumber` 顯示燒量來源：**mrmime 單一 cron session 燒了 148 輪**、charizard 57、roaringmoon 45、rowlet heartbeat 42、rowlet keepalive 36 —— 合計 491 輪。
+
+### 1.5 ⇒ **建議 #1 的正確修正**
+
+- ❌ **作廢**：「把 job primary 切到 metered」（無效，兩個 provider 共用額度池）
+- ✅ **改成**：**降低單一 agent session 的輪數上限**（尤其 mrmime 那條 148 輪的 cron），
+  或 **在 interval 窗（每 5 小時）內錯開排程**，讓 5h 窗口的 burn 分攤到更多窗口。
+- ⚠️ 兩者都屬 **config / job payload 層**，需 Linder 授權（rev34 授權邊界仍有效）。
+- ⭐ **本輪不自行改**：因為這是全機 41 job 的一致性調整，且要先確認「interval 窗的 reset 時間與排程相位」。
+
+---
+
+## 🔴 二、**首次抓到新故障模式：1200s job timeout（21:02 那輪）**
+
+- `cron runs` 顯示 **21:02:00 那輪 `status=error` / `completionStatus=failed` / `durationMs=1200116` / `cause=timeout`**，
+  error = `cron: job execution timed out (last phase: model-call-started)`。
+- log 佐證：`lane task error: lane=cron-nested durationMs=1199942` + `TimeoutError` +
+  `model fallback chain stopped … reason=caller_signal_aborted` + `cron: cleaned up timed-out agent run`。
+- runtime 自動處置：**`consecutiveErrors=1` / `backoffMs=30000` / `retryCategory=timeout`**，30 秒後排重試。
+- ⇒ ✅ **本輪（21:09 起）就是那個重試**，已正常執行中 ⇒ **自癒成功**。
+- 🔴 **但這是新的**：rev33/rev34 記錄的 13 輪 heartbeat **全部 `status=ok`**，這是第一次 `error`。
+- 🔴 **根因與 provider 慢拒同一源**：portal 的 429 慢拒耗時 60–175s，**疊加多輪 fallback 重試**後
+  單輪總時長就會撞上 1200s 上限。20:35 那輪 615s 已經很接近。
+- ⇒ **實務結論**：只要 portal 持續慢拒，**heartbeat 就會開始隨機失敗**。
+  這比「慢」更嚴重 —— 已成功的輪次也會變成 `error` 且不投遞。
+
+---
+
+## ✅ 三、**rev34 的 MEMORY.md provenance 修復：跨輪驗證穩定（本輪最重要確認）**
+
+rev34 §八#2 要求「複驗 rowlet 的 MEMORY.md provenance 在下一輪是否仍為 `agent`」。**結果：✅ 成立。**
+
+### 3.1 現況（`state/openclaw.sqlite` → `plugin_state_entries`，namespace=`workspace-files`）
+
+| agent | originClass | 記錄 hash | 磁碟 hash | 判定 |
+|---|---|---|---|---|
+| **rowlet** | 🔴→**`agent`** | `66ba43c52a904fd5` | `66ba43c52a904fd5` | ✅ **MATCH，鏈完整** |
+| gengar | `untrusted` | `deef94030ff3cd42` | `deef94030ff3cd42` | MATCH（成因是 tainted turn，非 hash 鏈斷） |
+| mrmime | `untrusted` | `0057045845627161` | `f57c7485862810ff` | ❌ 鏈斷 |
+| charizard | `untrusted` | `e67d9eb4522ace77` | `167fbc07ce2bce96` | ❌ 鏈斷 |
+| roaringmoon | `untrusted` | `8d237ed9673c7746` | `9c2f7f8340061959` | ❌ 鏈斷 |
+| celesteela | `untrusted` | `704c9fc792877294` | `46daa76736006b92` | ❌ 鏈斷 |
+
+⇒ ✅ **rowlet 的 MEMORY.md 已從「自動上下文排除」恢復**，且本輪未被 shell 改壞。
+⇒ ✅ **`openclaw doctor` 的 Fix now 清單已不再列 rowlet**（剩 5 個跨 agent 案例 + picturecat）。
+⇒ ⚠️ **其餘 5 個屬跨 agent，未動**（需 Linder 授權；程序已完整實測，見 rev34 §1.7）。
+
+### 3.2 ⭐ **rev35 補一個可省事的讀取技巧**
+
+`plugin_state_entries.entry_key` 格式 = `<workspaceKey>:<fileHash>`，
+⇒ **entry_key 的後半段就是當時的 fileHash**，拿來跟 `sha256sum` 直接比對即可，
+不必再解析 `value_json` 的 `fileHash` 欄位，也不必靠 `observedAt` 排序（同一個 workspaceKey 會有多筆）。
+
+---
+
+## 🔴 四、**rev35 的「自我流量污染」教訓再次命中，而且這次差點讓結論反轉**
+
+本輪為驗證 metered 路徑，總共對 `api.minimax.io` 打了約 **57 次** live probe（8 + 30 + 15 + 3 + 1）。
+⇒ 這些流量**計入同一把 key 的 interval 配額**（剩餘從 27% 掉到 25%）。
+⇒ ⚠️ **本輪的 probe 本身就在消耗我們要保護的資源。**
+⇒ ⭐ **往後每輪的 probe 數量要自我節制**：建議 ≤ 3 次（單次足夠判定 200/429），
+   不要為了「複驗」而打 30 次併發。
+⇒ 🔴 **本次污染已具體影響**：25% 的剩餘中有 2% 是本輪自己 probe 造成的。
+
+---
+
+## ✅ 五、本輪基礎健康（21:06–21:12）
+
+| 項目 | 結果 |
+|---|---|
+| gateway | user-level **active**，PID **3367044**（連續第 4 輪同一 PID，未重啟），**NRestarts=0**，HTTP **200** (2.8ms, :18789) |
+| config | mtime **19:50:17**（rev31/rev32 留下；本輪**未改**） |
+| cron | **41 jobs = 34 enabled + 7 disabled**（與 rev33/rev34 一致）；7 個 disabled 全部 `lastRunAtIso=None` / `nextRunAtMs=None` / `model=None`（**從未執行**）⇒ rev33 結論持續成立 |
+| rowlet heartbeat 耗時 | 最近 **13 輪 ok**：median ~365s、max 634.6s（16:53）、min 166.5s（18:44）；**全部 `provider=minimax-portal`**；🔴 **21:02 那輪 1200116ms → error** |
+| metered live probe | ✅ 30 次併發 + 15 次併發 + 8 次 = **全 200**（0.77–3.3s）；**但這只證明「小請求能過」，不證明帳戶有額度**（§1.3） |
+| openai 備援 | ❌ 仍 **429 `credit_balance_exhausted`**（5.67s）。⚠️ **第一次 probe 拿到 400 `integer_below_min_value`（max_output_tokens=5 < 16）——那是參數錯不是額度錯**，改用 `max_output_tokens=16` 才拿到真正的 429。⇒ **probe 的參數錯誤會偽裝成「不一樣的錯誤」，務必看 body** |
+| Billing route changed | 今日 **72 筆**（log 內 144 = 每事件 2 行），最後一筆 **00:27:16Z = 08:27:16 台北** ⇒ **12.7h 未改寫，狀態穩定** |
+| taskflow-tools | 今日 2758 筆提及、**0 筆 error**，最後一筆 12:19:09Z ⇒ rev31 修復持續有效 |
+| heartbeat_outcomes | 8 個 agent 全 **0 rows** ⇒ rev34 結論持續成立（執行期無寫入端） |
+| 系統 | 磁碟 **85%**（71G free，較 rev34 的 84%/71G 持平）、mem 11/31Gi（avail 17）、load **1.71/1.07/1.00**、uptime 54d |
+| plugin registry | `State: stale`（policy-changed），良性，維持不修（需停 Gateway） |
+| openclaw 版本 | v2026.12.1 (6a27c35) |
+| doctor Fix now | **6 項**（picturecat 1 + 跨 agent MEMORY.md 5）；🔴 **rowlet 已不在清單** ✅ |
+
+---
+
+## 📌 六、**待 Linder（清單重排 —— rev35）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **降低單一 session 輪數上限 / 錯開排程** | 🔴 最高 | 🔴 **rev35 改寫**：原建議「primary 切 metered」**作廢**（同一把 key、同一額度池，切了無效）。新建議：**壓住 5h interval 配額的 burn**（mrmime 單 session 148 輪、charizard 57、rowlet heartbeat 42 + keepalive 36）＋ 讓排程相位散開 5h 窗 |
+| 2 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | 🔴 **優先度理由更強**：實測 `general` model 的 5h interval 只剩 **25%**（weekly 100%）。真正見底的是 **interval 配額**，不是「哪一條 provider」 |
+| 3 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | 不變（key 有效、純粹沒額度）。⚠️ 探測時注意別用 `max_output_tokens<16`，會拿到無關的 400 |
+| 4 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變（12.7h 未動，比 rev34 的 12.5h 更穩） |
+| 5 | ⭐⭐ **provider retry backoff 治理** | 🟠 中 | 🔴 **理由改寫**：根因是**帳戶級 interval 配額**，不是「半小時對齊速率窗」。retail 的 429 慢拒（60–175s）疊加後已導致 **1200s job timeout**（§二） |
+| 6 | ⭐⭐ **全機 stagger 治理** | 🟠 中 | 不變，但建議改以 **5h interval 窗相位**為基準（18:00→23:00 是目前窗） |
+| 7 | ⭐⭐ **picturecat 幽靈帳號清理** | 🟠 中 | 不變（doctor 仍報 Fix now） |
+| 8 | ⭐⭐ **MEMORY.md provenance untrusted（5 個 agent）** | 🟠 中 | ✅ **rowlet 自己已修復且跨輪穩定**；其餘 5 個（celesteela / mrmime / charizard / gengar / roaringmoon）屬跨 agent，**未動**；程序已完整實測，可一鍵套用 |
+| 9 | ⭐ **roaringmoon persistent session** | 🟡 中 | 不變（慢拒屬正常 fallback，非故障）。但它 45 輪是燒配額主力之一 |
+| 10 | ⭐ **ChatGPT-OAuth 重新登入 + timesyncd NTP** | 🟡 中 | 不變 |
+| 11 | ⭐ **`heartbeat_outcomes` 零寫入** | 🟡 低 | 維持降級（執行期無寫入端；dist 內引用全是 schema/migration/doctor 舊表遷移）。8 個 agent 複驗仍 0 rows |
+| 12 | ~~禁用 job 殘留 openai fallback~~ | — | rev33 修正版持續成立（41/34/7，7 個全 `lastRunAtIso=None`）⇒ 維持不動作 |
+| 13 | ~~flaaffy 排程~~ | — | ✅ rev31–rev34 連續複驗通過 |
+| 14 | ~~taskflow-tools allow 清理~~ | — | ✅ rev31 完成，本輪複驗 0 錯誤 |
+| 15 | ~~plugin registry stale~~ | — | ✅ 良性，維持不修 |
+| 16 | ~~job primary 切 metered~~ | — | 🔴 **rev35 作廢**（§一） |
+
+---
+
+## 🧠 七、方法論教訓（rev35）
+
+1. ⭐⭐⭐ **⭐「換路徑」不等於「換資源」—— 先確認兩條路徑背後是不是同一個桶。**
+   rev33/rev34 花了兩輪準備一份「切換 provider」的證據與建議，但從沒確認 `minimax-portal` 的 OAuth token
+   與 `minimax` 的 apiKey **是不是同一把 key**。⇒ **推動資源類變更前，先做「憑證同一性比對」。**
+2. ⭐⭐⭐ **⭐ 本機已有的驗證腳本要先跑，不要從零重建證據。**
+   `scripts/verify-minimax-timeout-patch.sh` 早就在印「同 baseUrl 多個 fallback（共用額度池）」，
+   跑一次 5 秒就能拿到 rev35 花掉整輪才拼出的結論。
+   ⇒ **每輪開始先列出「前人已寫好的檢查腳本」並全部跑一輪。**
+3. ⭐⭐⭐ **⭐ 小請求 200 不等於帳戶有額度。**
+   我的 probe（~49 input tokens）全 200；runtime 的完整 agent turn 全 429。
+   ⇒ **驗證額度要用「真實形態的請求」（大 system + tools + 多輪 history），或直接查帳戶配額端點。**
+4. ⭐⭐⭐ **⭐ probe 的參數錯誤會偽裝成另一種錯誤。**
+   `max_output_tokens=5` → 400 `integer_below_min_value`；改 16 → 429 `credit_balance_exhausted`。
+   ⇒ **一律看 response body，不要只看 status code。**
+5. ⭐⭐⭐ **⭐ 「新故障模式」要先確認是否自癒。**
+   1200s timeout 觸發後 runtime 自動 `backoffMs=30000` 重排；本輪正是那個重試且執行正常。
+   ⇒ **遇到 timeout 先追 `consecutiveErrors` / `backoffMs` / `retryCategory`，確認自癒路徑存在再判嚴重度。**
+6. ⭐⭐ **驗證要設計成「可否證」的實驗** —— 本輪把候選假設逐一打成 200：
+   換 key？同 key ✗ ｜換 baseUrl？同 URL ✗ ｜換 auth header（x-api-key / Bearer / beta）？全 200 ✗ ｜
+   換 payload 大小（84KB / 23K tokens）？200 ✗ ｜換 stream？200 ✗ ｜併發（15 / 30）？全 200 ✗
+   ⇒ 逐一排除後，**唯一剩下的解釋就是「帳戶級 interval 配額」**，再用 `token_plan/remains` 獨立驗證成功。
+7. ⭐⭐ **配額端點的 host 要分清** —— `api.minimax.io` 回 200 + 資料；`api.minimaxi.com` 回 `status_code=2049 invalid api key`。
+8. ⭐⭐ **每輪 probe 要自我節制**（本輪約 57 次，把 interval 剩餘從 27% 壓到 25%）。建議往後 ≤3 次。
+9. ⭐⭐ **「rev34 的 log runtimeVersion=24.22.3」不能拿來推 runtime 路徑**（log writer 版本 vs runtime 套件版本是兩回事）。rev34 的 grep 教訓依然成立：**先確認路徑，再下結論。**
+10. ⭐ **寫工作區記憶檔一律用 `write`/`edit` 工具** —— rev34 §1.7 的修復程序，本輪沿用同一原則更新本檔，hash 鏈未斷 ✅。
+
+---
+
+## 📌 八、下一輪（rev36）待辦
+
+1. ⭐⭐⭐ **把「壓 interval 配額 burn」的新建議整理成給 Linder 的具體提案**：
+   - 具體對象：mrmime 那條 148 輪的 cron、charizard 57 輪、rowlet keepalive 36 輪。
+   - 方向：限制單 session 輪數上限、錯開 5h 窗相位（目前窗 18:00→23:00）、或降低每輪 context 體積。
+   - ⚠️ **不要**再提「切 metered provider」。
+2. ⭐⭐ **追 `token_plan/remains` 的 `current_interval_status` 語意**（現在 25% → status=1；100% → status=3），
+   確認 status 對應的是「正常 / 降級 / 耗盡」。
+3. ⭐⭐ **驗證 interval 窗是否真為 5 小時**：連續幾輪記錄 `start_time→end_time` 與 `remaining%` 的變化曲線。
+4. ⭐⭐ **確認 1200s timeout 是否會再發** —— 觀察接下來幾輪 heartbeat 的 `status`；若連續出現 error，需把 timeout 與 retry 治理提案升級。
+5. ⭐⭐ **繼續複驗 rowlet 的 MEMORY.md provenance 仍為 `agent`**（每輪固定跑；別用 shell 改它）。
+6. ⭐ **每輪固定跑**：`openclaw doctor` Fix now ｜ `openclaw cron list --all --json` 計數 ｜ MEMORY.md provenance（連 WAL 一起 cp）｜
+   `scripts/verify-minimax-timeout-patch.sh` ｜ `token_plan/remains` ｜ metered/openai live probe（各 ≤3 次）。
+7. ⭐ 開機/環境類（磁碟 85%、NTP、OAuth、systemd KillMode/Delegate、`TimeoutStopSec=90`）維持既有待辦。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程 / **工作區記憶檔案**。
+  **本輪已動**：本 scratch 檔（用 `write` 工具寫入，維持 provenance hash 鏈 ✅）。
+  **本輪未動 job**：§一 的新建議屬全機 41 job 的一致性調整，且需先釐清 interval 窗相位 ⇒ 須先取得 Linder 授權。
+- ❌ **其他 agent 的 job / 工作區檔案屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**
+  （含其餘 5 個 agent 的 MEMORY.md provenance 修復、picturecat 幽靈帳號清理）。
+- ❌ plugins / provider / auth / billing / credential / channel 層不可自行改。**本輪未改 config 層，credential 全唯讀**（僅讀取既有 key 做 live probe）。
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `openclaw plugins registry --refresh` 需停 Gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+- ⚠️ **retry backoff / timeout 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

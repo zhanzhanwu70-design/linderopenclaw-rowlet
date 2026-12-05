@@ -1,0 +1,60 @@
+# Heartbeat Checklist — rowlet (rev49, 2026-12-05 04:55 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev49（🔴🔴🔴 **結案** rev48 #1 — `timeoutSeconds=300` 正常運作、不需改；rev48 的「逾時鏈跑到 301–1398s ⇒ 設定沒生效」是**把重試鏈誤當單次請求**）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev49）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 `timeoutSeconds=300` 生效正常 — rev48 的判斷前提是錯的**
+- 12-04 的 **484 筆 agent_end 只對應 134 個 distinct runId**，**94 個 runId 有 >1 筆**（最多 15 筆）
+- 機制 = **fallback 鏈（3 候選）× retry round（attempt 1–4）** ⇒ 單一 run 最多 **12 次 provider 請求**
+- 「跑到 1398s」= 多輪多候選的**累計**，不是單次請求超時
+- 程式碼證實（`dist/model.configured-overrides` → `model.registry-resolution` → `ai-transport-host`）：
+  `timeoutSeconds` → `requestTimeoutMs=300000` → **每次 provider HTTP 請求 300s 後 abort，行為正常**
+
+**② 🔴 決定性反證：>300s 的 run 有 292 個是「成功的正常長工作」**
+- `audit_events` 配對 `agent.run.started`↔`agent.run.finished`（1797 筆完整配對）：
+  >300s 共 **554 筆** → succeeded **292** / timed_out 105 / failed 83 / blocked 60 / cancelled 14
+  >1200s 共 **143 筆** → timed_out 59 / **succeeded 53** / …
+- **533/554 有 tool call**（403 個做 **≥10 次**）⇒ productive turn，不是 hung request
+- 單次 provider 請求實測：median **24.6s**、p90 **134.3s**；落在 **295–305s 窗口 = 0 筆**
+  ⇒ 請求**根本沒跑到 300s**（多在 0–120s 就斷線/DNS 失敗/過載）
+
+**③ 🔴 撤回 rev48 的「縮 timeoutSeconds 可省 3.0–3.3 小時/天」**
+- 該結論建立在「逾時鏈 median 104.8s = 單次請求」上，**前提錯誤**
+- 縮到 90s 對一個 median 24.6s 的請求分布 **≈0 收益**
+- ⇒ 原 #5 建議**撤回**；**真正的旋鈕是 `retry.provider.maxRetries`（預設 3）與 `maxRetryDelayMs`（預設 60s）**
+
+## 📌 rev49 待辦
+1. ⭐⭐⭐ **處理 `overloaded_error` 零救援** — 12-05 13 筆 429、0 個 failover decision
+2. ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** — 12-04 配額耗盡窗 01h/02h、04h、07h/08h、22h
+3. ⭐⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — 需 Linder 提供憑證
+4. ⭐⭐⭐ **【新】調 `retry.provider.maxRetries`（預設 3）／`maxRetryDelayMs`（預設 60s）** — 這才是逾時鏈長的真正原因；建議 `maxRetries=1~2`
+5. ⭐⭐ **撤回「縮 timeoutSeconds 到 90–120s」的提案** — 收益 ≈0
+6. ⭐⭐ **恢復 openai 備援**（billing 22 + auth 6）
+7. ⭐⭐ **cron job 執行逾時（1200s 上限）** — ⬆️ 升級：>1200s 的 143 筆中 **53 筆 succeeded** ⇒ 上限可能誤殺正常長工作，需重新評估
+8. ⭐⭐ fallback 鏈不一致 / compaction.mode / contextTokens
+9. ⭐ 磁碟 87%、NTP、OAuth、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+10. ⬇️ 降級：charizard 錯誤率
+
+### 🔴 本輪結案 / 降級的 rev48 待辦
+| rev48 待辦 | 結論 |
+|---|---|
+| #1「釐清 `timeoutSeconds` 實際作用範圍」 | ✅ **結案**：= 單次 provider 請求 abort 上限，**正常生效、不需改** |
+| #5「縮 timeoutSeconds 省 3.0–3.3h/天」 | 🔴 **撤回**：前提錯誤，實際收益 ≈0 |
+| #7「cron 1200s 上限」 | ⬆️ 升級為 #7 優先項 |
+
+## ✅ 本輪健康
+- gateway PID **3367044**（連續第 **18** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 41 = 34 enabled + 7 disabled；今日 error 1（gengar Apply Patch failed）
+- 磁碟 87%（62G free，第 16 輪持平）；mem available 17G；load 0.78/0.77/0.80；uptime 54d
+- probe 紀律 ✅ 本輪 **0 次**（沿用 rev48 04:2x 的 interval 93% 讀數，不重複打 API）
+- ⚠️ 環境：無 `sqlite3` CLI ⇒ 續用「複製 state（含 wal）到 /tmp + Python `sqlite3` mode=ro」

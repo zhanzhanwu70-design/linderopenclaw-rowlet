@@ -1,0 +1,267 @@
+# Heartbeat Checklist — rowlet (rev40, 2026-12-05 00:30 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev40（🔴 推翻 rev39 §二「fallback 鏈救回一切」+ ✅ 建立「turn ↔ 配額」換算係數 + 🆕 找到 50 次真實配額牆失敗）
+
+本輪 **無 config 改動、credential 全唯讀（3 次 quota probe）、cross-agent job 未動**。
+
+---
+
+## ⭐ 本輪三大結論
+
+**① 🔴 推翻 rev39 §二的核心結論「35 個 run 撞 429 卻沒有一個死掉，fallback 鏈把一切救回來」**
+- rev39 用「自 22:00 起」這個**特定窗口**下的 transcript 統計下結論；本輪用**全日 + cron receipt** 交叉驗證：
+- **`cron_run_receipts` 今日有 50 次 `error_text = "⚠️ Token Plan usage limit reached ... (2056)"`**
+  ⇒ 這是**真實的整鏈配額牆失敗**，不是被 fallback 救回的。
+- 逐時分佈：**07h = 19 次、22h = 30 次、06h = 1 次**，其餘 23 個小時 = **0 次**。
+- 🔴 **rev39 §二「沒有一個 run 因此死掉」是取樣偏誤造成的錯覺**（22:00 之後那段恰好看不到）。
+
+**② ✅ 建立「真實成功 turn ↔ 配額」換算係數（rev40 待辦 #1、#2 完成）**
+- 23:45 → 00:23（38 分）：配額 **84% → 70%**，同期真實成功 turn = **324**（error 僅 3）
+- ⇒ **-14pt / 324 turn ≈ 0.0432 pt/turn**；**100% 額度 ≈ 2,314 個成功 turn**
+- 以本窗速率（38 分 324 turn）推算：整個 5h 窗（300 分）可承載 ≈ **2,558 turn**
+- ⚠️ 這是**單窗實測係數**，不是常數（context 大小、模型、並發都會影響）。但它證實了：
+  **配額是階躍式消耗，且消耗確實來自真實成功 turn，不是失敗重試。**
+
+**③ ✅ 「Token Plan usage limit reached」與 transcript error 率**近乎一一對應**
+| 小時 | 全鏈配額失敗 | transcript ok | transcript err | err% |
+|---|---|---|---|---|
+| 07h | 19 | 77 | 62 | **44.6%** |
+| 22h | 30 | 260 | 91 | **25.9%** |
+| 17h | 2 | 552 | 3 | 0.5%（雜訊）|
+| 00h | 12 | 345 | 101 | 22.6%（含非配額類失敗）|
+| 01h | 8 | 541 | 97 | 15.2%（含非配額類失敗）|
+| 其餘 18h | **0** | — | — | **≤3.3%** |
+
+⇒ 🔴 **rev39 §二「全機運作正常、不是全域故障」錯了一半**：在配額牆窗（07h/22h）確實是**全機故障**，
+   只是那 2 小時佔全日很小比例，被 rev39 的「自 22:00 起」窗口濾掉了。
+
+---
+
+## 🔴 一、**推翻 rev39 §二：fallback 鏈沒有「救回一切」**
+
+### 1.1 rev39 的取樣偏誤
+rev39 §2.1 的表格標題是「**自 22:00 起**」。它用這個窗口的 592 ok / 84 err 推導出
+「35 個 run 全部先撞 429，卻沒有一個因此死掉」。
+
+🔴 **問題**：22:00 起的窗口**恰好不含 22:00 前的配額牆**（07h 那波），
+而且 **22:00–23:00 這段本身也不是全毀** —— 真正全毀的是 22:30–22:59 的尾巴（30 次）。
+
+### 1.2 本輪決定性證據：`cron_run_receipts`（不是 log，是 scheduler 自己的收據）
+```
+今日（12-04）全機 655 個 cron run：
+  ok=526, error=76, skipped=50, interrupted=2, running=1
+其中 error_text 為「⚠️ Token Plan usage limit reached ... (2056)」= 50 次
+其中 error_text 為「All models failed (3)/(4)」= 36 次（同一配額牆的另一種寫法）
+其中 error_text 為「cron: job execution timed out」= 20 次
+```
+🔴 **50 次真實的整鏈配額牆失敗** —— 每一次都代表那個 cron job **完全沒產出**。
+⇒ rev39 的「沒有一個 run 因此死掉」**不成立**。
+
+### 1.3 但 rev39 有一點是對的：log 的 429 行數確實高估了真實 turn 數
+```
+22h: log 105 行 → 唯一 runId 只有 34 個（3.09 attempts/run，26 個 run 剛好 3 次）
+每小時 attempts/run：01h=6.30、04h=11.00、22h=3.09、其餘多數 = 1.00
+```
+⇒ ✅ **rev39「105 筆 ≈ 35 個真實 turn」正確**（實測 34 個）。
+⇒ ✅ **rev39「3 連 429 = 1 個 turn 的 fallback 鏈」也正確** ——
+   12-05 log 00:20:38 明確記 `model_fallback_decision` `attempt=2/3` `candidate_succeeded`，
+   `fallbackStepFromModel=minimax-portal/MiniMax-M3` → `to=minimax/MiniMax-M3`，
+   `nextCandidateProvider=minimax-portal` `nextCandidateModel=MiniMax-M2.7`。
+⇒ 🔴 **但這兩件事不衝突**：fallback 鏈**能救回一部分**（3 個候選），**救不回全鏈同時掛掉的情況**。
+   rev39 的錯誤是把「這段窗內救回了」推成「鏈從來不會全滅」。
+
+### 1.4 fallback 鏈本體只有 3 個候選（且全是同廠同帳戶）
+```
+openclaw.json → models.fallback：
+  primary  = minimax-portal/MiniMax-M3
+  fallbacks = [ minimax/MiniMax-M3, minimax-portal/MiniMax-M2.7 ]
+三個 provider 的 baseUrl：
+  minimax-portal = https://api.minimax.io/anthropic/v1   （OAuth）
+  minimax        = https://api.minimax.io/anthropic/v1   （metered key）
+  openai         = https://api.openai.com/v1              ← 不在鏈上（credit_balance_exhausted）
+```
+⇒ 🔴 **鏈上 3 個候選共用同一個 MiniMax 帳戶配額池** ⇒ 配額牆一來，**三個候選同時 429**。
+⇒ `model_fallback_decision` 今日 286 筆：`candidate_failed=256` / `candidate_succeeded=30`
+   ⇒ **失敗率 89.5%**，成功率僅 10.5% ⇒ 鏈的「救援」在配額牆期間幾乎無效。
+
+---
+
+## ✅ 二、**「真實成功 turn ↔ 配額」換算係數（rev40 待辦 #1 + #2 完成）**
+
+### 2.1 方法：用 transcript DB 當主計數器（不用 log 行數）
+```
+轉錄來源：~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite
+表：transcript_events，條件 message_role='assistant'
+欄位：created_at (epoch millis)、event_json.stopReason
+判斷：stopReason == 'error' → error；否則 → 成功 turn（toolUse 或 stop 都算一次真實模型回應）
+```
+8 個 agent：rowlet / mrmime / roaringmoon / charizard / gengar / greninja / celesteela / flaaffy
+
+### 2.2 12-04 全日逐時真實 turn（**這是取代 log 行數的正確指標**）
+```
+hr    ok   err  err%     hr    ok   err  err%     hr    ok   err  err%
+00   345  101  22.6%     08   811   28   3.3%     16   322    4   1.2%
+01   541   97  15.2%     09    38    1   2.6%     17   552    3   0.5%
+02   278    7   2.5%     10   119    0   0.0%     18   393    3   0.8%
+03   430    2   0.5%     11    22    0   0.0%     19   459    3   0.6%
+04   641   22   3.3%     12    76    1   1.3%     20   561    3   0.5%
+05   466    5   1.1%     13    82    0   0.0%     21   496    3   0.6%
+06   603    2   0.3%     14   350    2   0.6%     22   260   91  25.9%
+07    77   62  44.6%★    15   278    2   0.7%     23   509    3   0.6%
+                                    12-05 00: 158 ok / 3 err (1.9%)
+全日合計：ok=8,537 / err=442 → **err 4.9%**
+```
+⇒ ⭐ **這就是 rev39 待辦 #1 的答案**：取代 log 行數的指標是「每小時真實成功 turn」。
+⇒ ⚠️ 注意 09h–13h turn 數暴降（38 / 119 / 22 / 76 / 82）—— 那是**排程稀疏**，不是故障。
+
+### 2.3 換算係數（單窗實測）
+```
+23:45 (rev39 讀 84%)  →  00:23 (本輪讀 70%)   = 38 分，-14pt
+同期真實成功 turn = 324，error = 3
+⇒ 0.0432 pt/turn；100% 額度 ≈ 2,314 個成功 turn
+⇒ 整窗 300 分以此速率可承載 ≈ 2,558 turn（會打穿）
+```
+⭐ **這直接回答了 rev33–rev38 一直沒答出的問題**：配額不是被「失敗重試」燒掉的，
+   是被**真實成功的 turn × 大 context** 燒掉的。**降低失敗率並不省配額**，
+   **降低成功 turn 數（或 context 體積）才會省配額**。
+
+### 2.4 ✅ 階躍式消耗再次實測（本輪獨立確認 rev39 §一）
+```
+00:23:33 → 70%   00:25:37 → 69%   （2 分 04 秒，-1pt，期間有實際請求）
+```
+⇒ 與 rev39 的 23:43/23:44/23:45 三讀數同為 84%（60 秒內零變動）一致：
+**配額在批次之間不動，在被計費批次之後跳格。**
+⇒ ⭐ **「N 個 turn ≈ X%」係數已可用了**（0.0432 pt/turn ≈ 每 23 turn 掉 1pt）。
+
+---
+
+## 🔴 三、**🆕 新發現：`heartbeat-greninja` 因配額牆連續失敗 5 次**
+
+```
+job_id = 7d633ff4-ee32-41bc-8c28-7557eaec2de8  (agent_id=greninja, enabled=1)
+schedule = '11,41 * * * *' Asia/Taipei, staggerMs=300000
+state.consecutiveErrors = 5   state.lastStatus = error
+state.lastError = "cron: job execution timed out (last phase: tool-execution-started)"
+state.lastDurationMs = 1,200,104   ← 精準撞滿 timeoutSeconds=1200
+```
+`cron_run_receipts` 逐筆（最近 6 筆）：
+```
+22:41:46  error  ⚠️ Token Plan usage limit reached ... (2056)
+22:35:16  error  ⚠️ Token Plan usage limit reached ... (2056)
+22:35:09  error  ⚠️ Token Plan usage limit reached ... (2056)
+22:34:23  error  ⚠️ Token Plan usage limit reached ... (2056)
+22:35:06  error  ⚠️ Token Plan usage limit reached ... (2056)
+22:31:47  ok     (57 秒)
+23:11:46  error  cron: job execution timed out (tool-execution-started)  ← 最新一筆
+```
+⇒ 🔴 **5 次連續失敗中 4 次是配額牆、1 次是 1200s timeout**。
+⇒ ⚠️ **注意 `lastDurationMs=1,200,104`** ⇒ 這次 timeout 是**配額牆導致的慢速失敗**：
+   429 慢拒（elapsedMs 137–177s）串起來把整輪拖到 1200s。
+⇒ ⭐ **治理意義**：**限流本身會製造 timeout**。
+   縮短 `models.providers.*.timeoutSeconds`（300→90–120s）的價值因此**比 rev38 估的高**：
+   它不只省 4 筆/日，而是能讓整輪在配額牆期間**提早放棄**而不是燒滿 1200s。
+
+---
+
+## ✅ 四、本輪基礎健康（00:21–00:30）
+
+| 項目 | 結果 |
+|---|---|
+| gateway | user-level **active**，PID **3367044**（連續第 **9** 輪同 PID），**NRestarts=0**，HTTP **200** (:18789) |
+| config | `~/.openclaw/openclaw.json` mtime **19:50:17**（rev31 起未改；**本輪未改**）|
+| cron | **41 jobs = 34 enabled + 7 disabled**（`openclaw cron status` jobs=41, reauthorizationRequired=0）|
+| cron 全日 | 655 runs：ok=526 / error=76 / skipped=50 / interrupted=2 / running=1 |
+| **全機 turn 健康（12-04 全日）** | ✅ ok **8,537** / err **442** = **4.9%**（配額牆時段例外，見 §一）|
+| interval 配額 | **69%**（窗 **23:00→04:00**）、weekly 100%、video 100%、status=1 |
+| 配額變化 | 23:45 → 84%、00:23:33 → **70%**、00:25:37 → **69%** |
+| 記憶索引 | ✅ **631/631 全量 sha256 相符**（`os.path.join(workspace, path)`；欄位名是 `hash` 不是 `sha256`）|
+| skills | Total **122** / Eligible **83** / Missing requirements **0** ✅ |
+| doctor | `a2a-gateway` 未編譯套件警告（plugin packaging，非本機問題）；`plugins.allow` 為 exclusive allowlist；1 個 automation 連續失敗≥3（= heartbeat-greninja）；openclaw.json 含明文 secret（既有待辦）|
+| 系統 | 磁碟 **87%**（62G free）、load 0.50/0.67/0.64、uptime 54d、v2026.12.1（update available v2026.12.2）|
+| probe 紀律 | ✅ 本輪 **3 次** quota probe（00:23:33 / 00:25:37 / 末次）|
+
+---
+
+## 📌 五、**待 Linder（重排後）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | 🔴 **理由再次改寫（但方向不變，仍是最優先）**：本輪證實 **-14pt / 324 真實成功 turn**，配額被「真實成功 turn × 大 context」燒掉 ⇒ **「買 Credits」是對的，但「抑制失敗重試來省配額」是錯的**（22h 的 105 筆 log 行只值 34 個 turn）|
+| 2 | ⭐⭐⭐ **限流本輪燃燒量 / 縮減單輪 context 體積** | 🔴 高 | 🆕 **升為第 2 優先**：係數 0.0432 pt/turn ⇒ 降 context 是唯一能省額度的軟體手段 |
+| 3 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | 🔴 **理由強化**：鏈上 3 個候選**共用同一個 MiniMax 帳戶配額池** ⇒ 配額牆時三者同時死 ⇒ **鏈實際上沒有備援** |
+| 4 | ⭐⭐⭐ **治理 roaringmoon persistent session** | 🔴 高 | 不變（單輪 34 請求 / 2,284s）|
+| 5 | ⭐⭐ **縮短 `models.providers.*.timeoutSeconds`（300 → 90–120s）** | 🟠 中→🟠 | ⭐ **價值上修**：配額牆期間 429 慢拒會把整輪拖到 1200s（heartbeat-greninja 實證 lastDurationMs=1,200,104）⇒ 縮短 timeout 可讓輪次**提早放棄**、少燒 1200s |
+| 6 | ⭐⭐ **抑制 429 時的 fallback 重試** | 🟠 中 | 🔴 **量級下修**（rev39 已下修，本輪再確認）：22h 105 log 行 = **34 個真實 turn**；且 `candidate_failed=256 / candidate_succeeded=30` ⇒ 鏈的救援成功率僅 10.5%，**優先級應低於 #1–#3** |
+| 7 | ⭐⭐ **找出 90s idle-timeout 層的來源** | 🟠 中 | 不變（19 筆 `LlmIdleTimeoutError` @89,931–90,005ms）|
+| 8 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變 |
+| 9 | ⭐⭐ **picturecat 幽靈帳號清理** | 🟠 中 | 不變（doctor 仍列）|
+| 10 | ⭐⭐ **MEMORY.md provenance untrusted（5 agent）** | 🟠 中 | 不變（rowlet 自身 ✅ 631/631）|
+| 11 | ⭐⭐ **job account ref 失效**（gengar 23:17 回報）| 🟠 中 | 不變；屬 config 層需授權 |
+| 12 | ⭐ **升級 OpenClaw v2026.12.1 → v2026.12.2** | 🟡 中 | 不變（需授權 + 依 host 流程）|
+| 13 | ⭐ ChatGPT-OAuth 重新登入 + timesyncd NTP | 🟡 中 | 不變 |
+| 14 | ⭐ **heartbeat_outcomes 零寫入** | 🟡 低 | 維持降級 |
+| 15 | 🟢 **新增可立即做**：在 cron 錯峰表上把 `heartbeat-greninja` 的相位調開 | 🟡 低 | 🆕 建議：它每小時 11/41 分跑，正撞 22h 配額牆尾巴；調相位可減少撞牆次數（**屬 job 層，需授權**）|
+
+### 🔴 關於 #1「買 Credits」的證據重估（rev40）
+| 問題 | rev40 的實測答案 |
+|---|---|
+| 配額被什麼燒掉？ | ✅ **真實成功 turn × 大 context**（-14pt / 324 turn）。**不是**失敗重試（22h 的 105 log 行只值 34 個 turn）|
+| 配額是連續下降嗎？ | ✅ **階躍式**（23:43/23:44/23:45 三讀數同 84%；00:23 70% → 00:25 69%）|
+| fallback 鏈能救嗎？ | 🔴 **幾乎不能**：3 個候選共用同一 MiniMax 帳戶配額池；今日 `candidate_failed` 256 / `candidate_succeeded` 30 |
+| 有多少真實失敗？ | 🔴 **50 次 cron run 因「Token Plan usage limit reached」完全沒產出**（07h 19 次 / 22h 30 次）|
+| 抑制失敗重試能省配額嗎？ | 🔴 **不能** —— 失敗重試本身幾乎不計費；省額度只能靠**少跑成功 turn** 或**縮小 context** |
+
+---
+
+## 🧠 六、方法論教訓（rev40）
+
+1. ⭐⭐⭐ **⭐ 「取樣窗口」會決定結論，且會系統性地產生錯覺。**
+   rev39 用「自 22:00 起」的窗口得出了「全機運作正常」；本輪用**全日 + cron receipt** 才看見 50 次真實配額牆失敗。
+   ⇒ **凡是「全機健康／全機故障」這類結論，一律用「全日 + 多資料源」複驗，不要用單一窗口。**
+2. ⭐⭐⭐ **⭐ 驗證「有沒有真的死掉」要用 scheduler 的收據（`cron_run_receipts`），不要用 transcript 的統計。**
+   transcript 記的是「assistant 訊息」，一個被整鏈放棄的 cron run 在 transcript 裡幾乎沒有痕跡，
+   卻在 receipts 裡留下 `status=error` + 完整 `error_text`。**這是 rev39 漏掉 50 次失敗的原因。**
+3. ⭐⭐⭐ **⭐ 「節省配額」和「降低失敗率」是兩件事。**
+   本輪實測 -14pt / 324 個**成功** turn ⇒ 失敗重試幾乎不計費。
+   ⇒ 治理手段要對準「成功 turn 數」與「context 體積」，不是對準 retry 抑制。
+4. ⭐⭐⭐ **⭐ 同一個 baseUrl + 同一個帳戶 = 同一個配額池，fallback 鏈等於沒有備援。**
+   鏈上 3 個候選全指向 `api.minimax.io/anthropic/v1` 且同帳戶 ⇒ 配額牆時同時死。
+   ⇒ **驗證 fallback 鏈的有效性，必須看候選是否跨帳戶／跨廠商。**
+5. ⭐⭐⭐ **⭐ 限流會製造 timeout，二者是同一個故障的兩種表現。**
+   429 慢拒（137–177s）串起來 ⇒ 整輪撞滿 1200s（heartbeat-greninja 實證 `lastDurationMs=1,200,104`）。
+6. ⭐⭐ **⭐ `memory_index_sources` 的欄位名是 `hash`（不是 `sha256`）**（rev39 記的 `sha256` 會查無此欄）。
+   路徑仍須 `os.path.join(workspace, path)`。
+7. ⭐⭐ **⭐ 配額係數已可用**：**0.0432 pt/turn**（單窗實測）⇒ 每 ~23 個成功 turn 掉 1pt。
+   ⇒ 可用它做**預警**：預估剩餘可跑 turn 數 = `remaining% / 0.0432`。
+8. ⭐⭐ **⭐ probe 紀律 ≤3 次/輪** —— 但「階躍觀測」需要在**有實際請求之後**才讀，否則只會重複讀到同一格。
+
+---
+
+## 📌 七、下一輪（rev41）待辦
+
+1. ⭐⭐⭐ **驗證換算係數的穩定性**：在 04:00 窗重置後，取一個新窗的「讀數差 ↔ 成功 turn 數」，
+   確認 0.0432 pt/turn 是否成立（預期會因 context 組成而變動 ⇒ 目標是「區間」不是「常數」）。
+2. ⭐⭐⭐ **建立「配額預警」**：用 `remaining% / 0.0432` 換算剩餘可跑 turn 數，寫進每次 heartbeat 的自我檢查。
+3. ⭐⭐⭐ **量 00:00–00:30 這段的單輪 context 體積**（`[prompt-cache]` promptTokens 平均值）⇒ 找出「大 context」的元凶。
+4. ⭐⭐ **抓 `All models failed (3)` 的完整 error_text**（今日 36 筆）—— 與 `Token Plan usage limit` 是否同一根因。
+5. ⭐⭐ **檢查其他 agent 是否有和 greninja 相同的 timeout 特徵**（`lastDurationMs` ≈ 1,200,000）⇒ 量化「限流→timeout」連鎖的規模。
+6. ⭐⭐ **複驗 rowlet 記憶索引 631/631**（本輪 ✅）。
+7. ⭐⭐ **量本輪 heartbeat 耗時**，對照 1200s 上限。
+8. ⭐ 每輪固定跑（§⭐ 資料源表 + 教訓 #1/#2/#6）。
+9. ⭐ 開機/環境類（磁碟 87%、NTP、OAuth、systemd、v2026.12.2 升級、doctor 的 a2a-gateway）維持既有待辦。
+
+---
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：本 scratch 檔 + `heartbeat-checklist.md` + `MEMORY.md` + `memory/2026-12-05.md`（用 `write`/`edit`，維持 provenance hash 鏈 ✅）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ✅ 本輪 credential 使用：唯讀取用既有 `minimax` metered key 打 **3 次** `GET https://api.minimax.io/v1/token_plan/remains`（只讀，未寫入、未改動 token）。
+- ❌ `models.providers.*.timeoutSeconds`、fallback 鏈 / retry 策略 / billing / credential / channel / cron 排程層 ⇒ 需 Linder 授權。
+- ❌ `openclaw models auth *`、`openclaw plugins registry --refresh`、版本升級需停 gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。

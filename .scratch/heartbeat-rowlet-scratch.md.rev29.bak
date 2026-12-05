@@ -1,0 +1,193 @@
+# Heartbeat Checklist — rowlet (rev29, 2026-12-04 19:25 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev29：✅ **系統已自行恢復（metered 額度回來）**；🔴 **推翻 rev26 的「08:31 後 metered 流量歸零」**；🔴 **推翻「cron lastStatus=ok 代表模型成功」**的隱含假設
+
+本輪 **無 config 改動、credential 全唯讀、cross-agent job 未動**。
+
+---
+
+## ⭐ 權威資料源（rev29 修正版 —— 日後沿用）
+
+| 用途 | 資料源 | 備註 |
+|---|---|---|
+| 請求流（誰在打、耗時、狀態） | `logs/openclaw-YYYY-MM-DD.log` 的 `[model-fetch] response` | 只含 provider/status/elapsedMs，**不含 body** |
+| **成敗真相（哪些 turn 真的完成）** | `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `transcript_events`（`message_role='assistant'`，`message.stopReason`） | ✅ **rev29 新增：這才是權威** |
+| 配額 | log 的 `minimax-portal usage: 5h N% left` | 只反映 portal/訂閱桶 |
+| 排程狀態 | `openclaw cron list` | ⚠️ `lastStatus=ok` **只代表 job wrapper 跑完**，不代表模型回覆成功 |
+
+---
+
+## 🔴 一、**推翻 rev26 的「08:31 後 metered 流量完全歸零」**
+
+rev26 §2.2 表格寫「08:31 後 `minimax` (metered) n=**0**，流量完全歸零」。
+**本輪重算（同一份 log、同樣的 `[model-fetch]` 解析）⇒ 該結論不成立。**
+
+| provider | 今日總數 | 最後一筆 | 分佈 |
+|---|---|---|---|
+| `minimax`（metered） | **147** | **08:11:59**（429, 719ms） | 00h–08h 活躍；08:11 後 **確實歸零** |
+| `minimax-portal` | 88 | 19:02:33（429, 109,615ms） | 00h–19h 全天分佈 |
+
+**修正**：metered 流量在 **08:11:59 之後**才歸零（rev26 誤寫成 08:31 —— 08:31 是 rev25 觀察到的「慢拒分界」）。
+但更重要的一點被 rev26 漏掉：
+
+> **metered 在 00:00–08:11 這段「有流量」的時間裡，也是幾乎全 429。**
+> 今日 metered 147 筆 = 429×141 + 503×4 + 502×2 + **2xx×0**。
+
+⇒ **兩條通道今日「同時」被限流**，不是「先 metered 壞、後 portal 壞」的接力。
+rev26 §2.2 表格把 08:31 後 metered 標成「—（歸零）」並解讀為「付費額度充足，正常回應」，
+**這是誤讀：metered 當時不是正常，是被限流到連請求都沒發出去。**
+
+---
+
+## 🔴 二、**推翻「cron lastStatus=ok = 模型成功」的隱含假設**（rev29 最重要發現）
+
+rev26/rev27 用 `openclaw cron list` 的 `Status=ok` 當「無故障」證據 ⇒ **這是錯的**。
+
+log 內 `embedded_run_agent_end` 事件今日共 **380 筆，`isError` 全部為 `true`**，
+`isError=false` 筆數 = **0**。而 `openclaw cron list` 顯示 34 個 enabled job **全部 ok**。
+⇒ **cron 的 ok ≠ 模型成功。**
+
+**關鍵：log 只記錄失敗的 agent run**（`embedded_run_agent_end` 只在 error 時 fire；
+成功 run 走 `embedded_run_agent_end` 以外的途徑，log 裡沒有對應成功事件）。
+所以「log 內 0 個成功事件」**不能**推論「0 個成功 turn」——這是 rev29 才搞清楚的取樣偏差。
+
+**權威驗證（SQLite transcript）**：
+`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `transcript_events`，
+`message_role='assistant'` 且 `message.stopReason`：
+
+- `stop` = 成功完成（end_turn）
+- `error` / `aborted` = 失敗
+
+### 各 agent 現況（最近 8 小時，Taipei 時區，逐筆）
+
+| agent | 最近幾筆的 stopReason | 判定 |
+|---|---|---|
+| **rowlet** | 17:48 stop、17:54 stop、18:19 stop、18:26 stop、18:44 stop、18:50 stop、**19:19 stop** | ✅ **連續 7/7 成功** |
+| **charizard** | 18:23 stop、**18:54 stop** | ✅ 連續成功 |
+| **mrmime** | 18:14 stop、19:05 stop、**19:13 stop** | ✅ 成功 |
+| **roaringmoon** | 18:33 error→18:33 stop、**19:02 error→19:02 stop** | 🟡 仍會 error，但**每次都有 fallback 接住**（error→~20ms 後 stop） |
+
+### 最後 90 分鐘全 agent 統計
+`ok=32, err=4`（rowlet 13/0、charizard 3/0、mrmime 11/1、roaringmoon 5/3）
+
+⇒ **結論：系統目前是健康的，且 roaringmoon 的「error」其實是 fallback 機制的正常運作**（primary 慢拒 → fallback 成功）。
+
+---
+
+## ✅ 三、**本輪 live 實測（唯讀）—— 這是「已恢復」的直接證據**
+
+### 3.1 metered `minimax`（付費額度）— **恢復了**
+
+| 實測 | 端點 / Header | 結果 |
+|---|---|---|
+| 1 | `api.minimax.io/anthropic/v1/messages` + `x-api-key` | **HTTP 200 / 1.10s** |
+| 2 | 同上 | **HTTP 200 / 1.31s** |
+| 3–5 | 同上（連續 3 次） | **200 / 0.74s、200 / 1.18s、200 / 0.71s** |
+| 6–8 | 同上（再 3 次，含 `Authorization: Bearer`） | **200 / 1.15s、200 / 10.84s、200 / 0.83s**，body 正確回 `PONG` |
+
+⇒ **8/8 全部 HTTP 200**，body 內容正確（`"text":"PONG"`），`stop_reason=end_turn`。
+⇒ 今日 metered 首次出現可用狀態；rev26 的「切回 metered」建議**在技術上已成立且已生效**（走 fallback 即命中）。
+
+### 3.2 `minimax-portal`（訂閱 Token Plan）
+- log 最後一筆 usage：**18:49:10 → 5h 視窗重置到 85% left，⏱4h10m**
+- 但 **19:02:33 仍回 429（elapsed 109,615ms，failoverReason=rate_limit）**
+⇒ **視窗「% left」重置 ≠ 額度桶已恢復**：19:02 的慢拒發生在重置之後。
+⇒ 可能存在**第二個限流桶**（訊息數/請求速率），`usage:` 只顯示其中一個。
+⇒ ⚠️ **不可用「% left 回升」當復原判據**，要用 live probe（200 才算）。
+
+### 3.3 openai 備援 — **仍然無餘額**
+- `GET /v1/models` → **200**（key 有效）
+- `POST /v1/chat/completions` → **429 `credit_balance_exhausted`**（`"You have no credits remaining"`，約 160 char key）
+⇒ 跨產品備援仍為 **0**。rev26 #4 不變。
+
+---
+
+## ✅ 四、**本輪基礎健康（全綠）**
+
+| 項目 | 結果 |
+|---|---|
+| gateway | user-level **active**，PID **3367044**，**NRestarts=0**，HTTP 200 (3.3ms) |
+| config | mtime **15:45**（未變動）；`agents.defaults.model.primary = minimax-portal/MiniMax-M3`；fallbacks `['minimax/MiniMax-M3','minimax-portal/MiniMax-M2.7']` |
+| cron | 34 enabled + 7 disabled；**全部 34 enabled lastStatus=ok**（但見 §二：ok 不等於模型成功） |
+| 模型 route | **26 個 job 的 Model 欄位仍全部 `minimax-portal/…`** ⇒ Linder 的 #1（切回 metered）**尚未在 job payload 執行** |
+| `Billing route changed` | 今日 144 筆全在 **08:21–08:27**；**19:00 後無新增** ⇒ 未再被改寫 |
+| 系統 | 磁碟 83% (79G free)、mem 11/31Gi、load 0.56/0.44/0.45、uptime 54d ✅ |
+| 版本 | 2026.12.1 (6a27c35) |
+
+---
+
+## 🔴 五、**rev29 新發現：`Billing route changed` 是雙向的自動平衡，不是單向漂移**
+
+rev26 §2.1 把它描述成「runtime 自動把 metered 改寫成 subscription/OAuth」⇒ **不完整**。
+實際 log 顯示**兩個方向都會發生**：
+
+```
+08:27:16 flaaffy model.fallbacks.0 : minimax-portal/… via subscription/OAuth -> minimax/MiniMax-M3 via metered API-key
+08:27:16 flaaffy model.fallbacks.1 : minimax/… via metered API-key            -> minimax-portal/… via subscription/OAuth
+```
+且 **2026-12-03 22:43 亦有同類事件**（roaringmoon / greninja / flaaffy）⇒ **非今日一次性事件，是每日/週期的自動選路由行為**。
+
+⇒ **教訓：runtime 會在兩個桶之間來回切換。**
+⇒ rev26 的 #2「阻止 runtime 自動改寫」若單純改 config 而不鎖定，**會被改回來**。
+⇒ 目前 config mtime 15:45 且 19:00 後無新事件 ⇒ **當前狀態穩定，無需動作**。
+
+---
+
+## 📌 六、**待 Linder（清單重排）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **充值 MiniMax Token Plan / 買 Credits** | 🔴 最高 | **理由修正**：不是「全機燒穿」那麼簡單——19:02 顯示「視窗重置到 85% 後仍慢拒」，⇒ 可能有**第二個限流桶**，只充值 Token Plan 可能不夠，**建議直接買 Credits（按量付費）** |
+| 2 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | **升級為 #2**：全機仍無跨產品備援，單一 MiniMax 桶見底＝全機停擺 |
+| 3 | ⭐⭐ **job payload 切回 `minimax/MiniMax-M3`**（26 個 job 仍是 portal primary） | 🔴 高 | **降為 #3**：技術上 metered 已 200 可用，但 primary 仍先撞 portal 慢拒（60–160s 延遲）才 fallback ⇒ 切回可消除延遲 |
+| 4 | ⭐⭐ **鎖定 billing route**（防 runtime 來回切） | 🟠 中 | 維持，但需知悉是**雙向**行為 |
+| 5 | ⭐⭐ **全機 stagger 治理**（`:00`/`:30` 家族 ±5min） | 🟠 中 | 維持 |
+| 6 | ⭐ **`roaringmoon:main` persistent session** | 🟡 中 | **降級**：§二 顯示其 error→stop fallback 正常接住，非獨立故障 |
+| 7 | ⭐ **ChatGPT-OAuth 重新登入 + timesyncd NTP** | 🟡 中 | 維持 |
+| 8 | **禁用 job 殘留 openai fallback**（09c7940b、6ddc8b4c） | 🟡 中 | 維持（充值前 re-enable 會直接踩死） |
+| ~~9~~ | ~~rev26 #2「阻止單向改寫」~~ | — | 🔴 修正為「雙向自動平衡」（§五） |
+| ~~10~~ | ~~rev24/25 歸因~~ | — | 🔴 已推翻 |
+
+---
+
+## 🧠 七、方法論教訓（rev29）
+
+1. ⭐⭐⭐ **`lastStatus=ok` 不等於模型成功**。job wrapper 成功 ≠ agent turn 成功。
+   必須查 transcript（`stopReason`）才知道有沒有真的回覆。
+2. ⭐⭐⭐ **log 的失敗事件會有取樣偏差**：`embedded_run_agent_end` 只記失敗 ⇒ 「log 裡 0 個成功」會被誤讀成「全滅」。
+   **必須用另一路徑（SQLite transcript）交叉驗證**才能定性。
+3. ⭐⭐⭐ **「配額 % left 回升」不等於「額度恢復」**：19:02 在視窗重置到 85% 之後仍慢拒 ⇒ 至少兩個限流桶。
+   **只有 live probe 回 200 才算恢復**。
+4. ⭐⭐⭐ **統計要對齊「時間窗 × 通道」兩個維度**。rev26 把「metered 147 筆全 429」誤讀成「付費額度充足，正常回應」，
+   只因為它把 08:11 後的歸零誤當成 08:31 後的歸零。⇒ **每個數字都要標明它自己的時間範圍**。
+5. ⭐⭐ **fallback 的 `error→stop` 配對是正常運作，不是故障**。看到 error 就要去看後面有沒有 stop。
+6. ⭐⭐ **同一把 key 連續多次 live probe**（本輪 8/8）比單次更能分辨「恢復」與「偶發成功」。
+
+---
+
+## 📌 八、下一輪（rev30）待辦
+
+1. ⭐⭐⭐ **驗證是否持續恢復**：以 live probe 為準（不要看 `% left`）。
+   若 metered 持續 200 ⇒ 在 scratch 記錄「已恢復」並把 #3（job payload 切回 metered）升為主項。
+2. ⭐⭐ **追第��個限流桶**：19:02 慢拒的 response body 沒進 log（只有 status 線）。
+   下次遇到時抓完整 body，找是否有「requests per window」類的第二次限流。
+3. ⭐⭐ **用 SQLite transcript 取代 log 做成功率統計**（§二）⇒ 寫成固定腳本，避免每輪重新推導。
+4. ⭐ **看 `heartbeat_outcomes` 表**（rowlet 側 0 rows）——若本來該填而沒填，是 heartbeat 機制本身的缺口。
+5. `flaaffy` heartbeat 排程：**仍壞**。`kind="every"`, `everyMs=35996400000`, **`anchorMs=1814183940`**（秒值誤填）⇒ `nextRunAtMs` = **2027-02-03 13:56**（約 14 個月後才觸發）。CLI 顯示為 `every 416d 15h / in 61d` 會誤導。⇒ 維持待 Linder（rev28 已提報，本輪未動，屬 cross-agent）。
+6. 開機/環境無變更類（磁碟 83%、NTP、OAuth）維持既有待辦。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程。本輪**未改**（目前 metered 已可用且 fallback 正常，先觀察，避免不必要的 config 變動）。
+- ❌ **其他 agent 的 job 屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth / billing / credential 層不可自行改。**本輪未改 config 層，credential 全唯讀（僅讀取既有 key 做 live probe）。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

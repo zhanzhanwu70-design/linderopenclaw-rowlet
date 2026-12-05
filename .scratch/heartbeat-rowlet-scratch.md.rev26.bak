@@ -1,0 +1,184 @@
+# Heartbeat Checklist — rowlet (rev26, 2026-12-04 18:45 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev26：🔴🔴🔴 **推翻 rev25 的「憑證／路由層」歸因**；✅✅✅ **真根因＝Token Plan（訂閱額度）耗盡 ＋ 08:21 的 Billing route 自動改寫**
+
+本輪 **無 config 改動、credential 全唯讀、cross-agent job 未動**。唯一動作＝**推翻 rev25 歸因 + 找到可執行的完整機制鏈**。
+
+---
+
+## 🔴 一、**rev25 的關鍵錯誤：把「憑證層」當成根因，但憑證其實是好的**
+
+rev25 說「`minimax-portal` 沒有 authored apiKey、且走 `mode: oauth` ⇒ 解析到不同/過期憑證 ⇒ 上游掛起後回 429」。
+**本輪用同一把 key 做三種 header 形狀的實測，直接推翻：**
+
+| 實測 | 端點 | Header | 結果 |
+|---|---|---|---|
+| A | `api.minimax.io` | `x-api-key: <同一把key>` | **HTTP 200 / 0.6–1.5s** |
+| B | `api.minimax.io` | `Authorization: Bearer <同一把key>` | **HTTP 200 / 0.55s** |
+| C | `api.minimax.io` | `x-api-key` + `Bearer` 同時 | **HTTP 200 / 1.4s** |
+| D | `api.minimaxi.com` | `Authorization: Bearer <同一把key>` | HTTP 401（invalid api key）⇒ CN 域不適用 |
+
+⇒ **同一把 key、不論哪種 header 形狀都秒回 200。憑證完全正常。**
+⇒ rev25 的「OAuth 解析到不同憑證」機制 **不成立**。
+⇒ rev25 #2「修 minimax-portal 憑證解析」**是錯誤處置方向**（改 apiKey 不會解決問題）。
+
+### 🔴 rev25 也推錯了 429 的**成因**
+本輪抓到 429 的**真實 response body**（rev25 只看了 status code，沒看 body）：
+
+```
+275 筆: 429 {"error":{"message":"Token Plan usage limit reached: Upgrade your Token Plan
+                  or purchase Credits for more usage. (2056)","type":"rate_limit_error"}}
+  8 筆: 429 {"error":{"message":"Token Plan rate limit reached: ... (2062)"}}
+```
+⇒ **這不是 auth 錯誤、不是網路問題、不是「上游排隊」——是明確的「Token Plan 額度用罄」。**
+⇒ rev25 的「非配額（rev23 錯）」**同樣錯**；rev23 的配額方向其實**才是對的**，只是當時用錯了資料源。
+
+---
+
+## ✅✅ 二、**真根因鏈（rev26 定案，證據閉合）**
+
+### 2.1 觸發點：**08:21–08:27 OpenClaw 自動改寫了 Billing route**
+
+log 內 `Billing route changed` 事件共 **144 筆**，時間窗 **08:21:29 → 08:27:16**：
+
+> `Billing route changed for agents.entries.<agent>.model.primary (agent rowlet):
+>  minimax/MiniMax-M3 via metered API-key
+>  -> minimax-portal/MiniMax-M3 via subscription/OAuth profile minimax-portal:default.`
+
+涵蓋 **全部 9 個 agent**（rowlet / roaringmoon / mrmime / gengar / greninja / celesteela / charizard / picturecat / flaaffy），
+每個 agent 的 `model.primary` 與 `subagents.model.fallbacks` 都從 **metered API-key（付費額度）** 被改寫成 **subscription/OAuth（Token Plan 訂閱額度）**。
+
+**注意：這不是我或 Linder 手動改的，是 OpenClaw runtime 在偵測到「Token Plan 有額度」後自動選擇更便宜的計費路由。**
+⇒ 這解釋了為什麼 `openclaw.json` mtime 是 15:45（那是後續寫入），而流量分界是 08:31。
+
+### 2.2 為什麼之後 100% 慢拒：**快拒→慢拒的分界不是「通道」，是「額度桶的耗盡速度」**
+
+| 時段 | provider | n | 慢拒（≥30s）率 | 說明 |
+|---|---|---|---|---|
+| 08:31 **前** | `minimax`（metered） | 147 | 12.2% | 付費額度充足，正常回應 |
+| 08:31 **前** | `minimax-portal`（Token Plan） | 68 | **2.9%** | Token Plan 尚有額度，正常回應 |
+| 08:31 **後** | `minimax`（metered） | **0** | — | **流量完全歸零**（全被改寫到 portal） |
+| 08:31 **後** | `minimax-portal`（Token Plan） | **19** | **100.0%** | Token Plan 已耗盡 ⇒ 每一筆都掛到逾時才回 429 |
+
+### 2.3 Token Plan 額度耗盡的完整軌跡（log 內 `minimax-portal usage:` 逐筆遞減）
+
+| 時間 | 剩餘 | 倒數 |
+|---|---|---|
+| 05:42:20 | 4h **44%** left | 2h 17m |
+| 08:08:30 | 5h **94%** left | 4h 51m（視窗剛重置） |
+| 08:21:42 | 5h **80%** left | 4h 38m ← **Billing route 改寫發生時** |
+| 08:27:34 | 5h **73%** left | 4h 32m |
+| 08:38:44 | 5h **60%** left | 4h 21m |
+| 14:10:35 | 5h **89%** left | 3h 49m（視窗再次重置） |
+| 15:16:03 | 5h **75%** left | 2h 43m |
+| 16:10:26 | 5h **63%** left | 1h 49m |
+| 16:49:32 | 5h **55%** left | 1h 10m |
+| **17:49:08** | 5h **32%** left | **10m** ← 逼近耗盡 |
+
+⇒ **Token Plan 的 5h 滾動視窗被全機 9 個 agent 共 26+ 個 cron job 一起燒完。**
+⇒ 視窗重置（08:08、14:10 各一次）後會短暫恢復 → 這正是「慢拒率 100%」卻仍偶爾成功的來源。
+
+### 2.4 為什麼「慢拒」要 60–260 秒才回？
+`Token Plan usage limit reached` 需要**先被上游排隊系統消化/退避**才回應 ⇒ 表現在本機就是 `elapsedMs` 極大（60,774–260,839ms），
+最後才吐 429。而付費額度被拒是**立即**回（快拒，中位 733ms）。
+⇒ **兩族分界仍是 `elapsedMs`，但成因是「上游退避時間」而非「本機排程」** —— 這點 rev25 也沒說清楚。
+
+---
+
+## 🔴 三、**三輪歸因的對錯總表（避免再翻第四次）**
+
+| 輪次 | 宣稱根因 | 判定 | 理由 |
+|---|---|---|---|
+| rev23 | MiniMax 配額耗盡 | 🔴 **方向對、證據錯** | 實測當時帳號回 200（當時 Token Plan 視窗剛重置），當時看到的 429 確實是 Token Plan limit |
+| rev24 | 上游 session 閒置冷啟動 | 🔴 **錯** | 已被 rev25 用 gap=2.9min 反例推翻 |
+| rev25 | 本機憑證/路由層（OAuth 解析） | 🔴 **錯** | 本輪三種 header 實測同一把 key 全 200；且抓到 429 body 明確寫 Token Plan usage limit |
+| **rev26** | **Token Plan 訂閱額度耗盡 + 08:21 Billing route 自動改寫** | ✅ **成立** | 144 筆 Billing route 事件 + 額度遞減軌跡 + live 實測三方閉合 |
+
+---
+
+## ✅ 四、**本輪實測事實（唯讀）**
+
+| 項目 | 結果 |
+|---|---|
+| 今日 responses | 234 筆（429=227、502=4、503=10、2xx=**0**）；慢拒 39 / 快拒 188 |
+| 最後慢拒 | 18:33:34 `roaringmoon:main` 429 elapsed **151,349ms**（自 rev25 的 18:03:30 又多 3 筆） |
+| 最後快拒 | **08:11:59**（= Token Plan 最後一次正常拒絕）⇒ 之後 **10h30m 零快拒** |
+| 08:31 後 portal 慢拒率 | **19/19 = 100.0%**（與 rev25 一致，狀態未改善） |
+| metered `minimax` live 實測 ×3 | **200 / 0.69s、200 / 1.52s、200 / 0.59s** ⇒ **付費額度完全可用** |
+| Bearer / x-api-key / 兩者並用 | 全 200 ⇒ 憑證無問題 |
+| openai 備援 live 實測 | **HTTP 429 `credit_balance_exhausted`**（餘額 0）⇒ 跨產品備援仍為 0 |
+| `api.minimaxi.com` + Bearer | 401 invalid api key ⇒ CN 域不適用此 key |
+| config | mtime **15:45**（未再變動）；`agents.defaults.model.primary = minimax-portal/MiniMax-M3`；`minimax-portal` 無 authored apiKey；`auth.profiles["minimax-portal:default"].mode = oauth` |
+| cron job | 34 個；26 個有 Model 欄位，**全部 `minimax-portal/…`**，0 個 `minimax/…` |
+| gateway | user-level **active**，PID **3367044**，NRestarts **0** ✅ |
+| 系統 | 磁碟 83%、load 1.00/0.61/0.52、mem 11/31Gi ✅ |
+| rowlet 排程 | 6 個 LLM job stagger 全 0、曝露 = [] ✅；本輪**未改 rowlet 排程** |
+
+---
+
+## 📌 五、**待 Linder（清單重排 —— #1 仍為單點最高槓桿，但理由已修正）**
+
+| # | 項目 | 嚴重度 | 說明 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **把主模型切回 `minimax/MiniMax-M3`（metered 付費額度，live 實測 200/0.6–1.5s）**：`agents.defaults.model.primary` 現為 `minimax-portal/MiniMax-M3`，26 個 cron job 的 Model 欄位也都是 portal。**付費額度是唯一已驗證可用的通道** | 🔴 最高 | 方向同 rev25 #1，但**理由改成「付費 vs 訂閱額度」** |
+| 2 | ⭐⭐⭐ **阻止 runtime 再把路由改寫回 OAuth/subscription**：`Billing route changed` 事件顯示 OpenClaw 會**自動**把 primary 從 metered 改成 subscription/OAuth（144 筆 / 08:21–08:27）。只改 config 可能會被再次改寫 ⇒ 需確認是否有「鎖定 billing route / 停用 Token Plan 偏好」的設定 | 🔴 最高 | **NEW（rev26 發現，最容易被忽略的一環）** |
+| 3 | ⭐⭐⭐ **充值 MiniMax Token Plan**（5h 視窗剩 32% 且持續下降，全機 9 agent 共享）或**購買 Credits**（429 body 兩者都建議）⇒ 直接消除慢拒 | 🔴 最高 | **NEW（rev25 誤判為「非配額」，實為配額）** |
+| 4 | ⭐⭐ **恢復 openai**（live 實測 `credit_balance_exhausted`，402 餘額 0）⇒ 跨產品備援仍為 0 | 🔴 高 | 維持 |
+| 5 | ⭐ **`roaringmoon:main` persistent session**（貢獻最多慢拒）—— 通道/額度修好後應自動消失 | 🟡 中 | 降級（rev24 #2 方向保留） |
+| 6 | ⭐ **密集排程治理**（每個 cron 首請求都撞上已耗盡的 Token Plan）—— 預期隨 #1 自動緩解 | 🟡 中 | 降級 |
+| 7 | **全機 stagger 治理**（`:00`/`:30` 家族 ±5min 收斂）⇒ **Token Plan 是 9 個 agent 共享的 5h 滾動視窗，錯開可顯著降低集體燒穿速率** | 🟠 中高 | 維持（rev22 的 13 個曝險 job）——**理由新增「共享視窗」** |
+| 8 | **ChatGPT-OAuth 重新登入 + timesyncd NTP** | 🟡 中 | 維持 |
+| ~~9~~ | ~~rev25 的「憑證／OAuth 解析」歸因~~ | — | 🔴 **已推翻（rev26）** |
+| ~~10~~ | ~~rev24 的「session 閒置冷啟動」~~ | — | 🔴 已推翻（rev25） |
+
+---
+
+## 🧠 六、方法論教訓（rev26）
+
+1. ⭐⭐⭐ **一定要讀 response body，不要只看 status code**。234 筆 429 全是 `Token Plan usage limit reached (2056)`，
+   這個字串就在 log 裡，但 rev23–25 三輪都只統計 `status=` 與 `elapsedMs=` ⇒ 錯過了最直接的答案。
+   ⇒ **每輪開頭就固定「權威資料源 + 欄位定義 + body 也要看」寫進 scratch**。
+2. ⭐⭐⭐ **「我改 config 生效了」不等於「是我改的那個在生效」**。本輪發現路由是 **runtime 自動改寫**的（144 筆 `Billing route changed`），
+   人為設定只是其中一環。⇒ **排查時必須追「誰在什麼時候改了它」，而不只是「現在它是什麼」**。
+3. ⭐⭐⭐ **同一把 key 要窮舉 header 形狀做 live 實測**（x-api-key / Bearer / 兩者 / 別的 host）。
+   3 種形狀全 200 ⇒ 一劍排除「憑證層」，直接指向「額度層」。這比讀 10 頁 log 更快收斂。
+4. ⭐⭐⭐ **「慢拒 vs 快拒」的分界（elapsedMs）背後是「上游退避」**。付費額度不足＝立即拒（快），
+   訂閱額度不足＝排隊退避後拒（慢）⇒ 從耗時就能反推是哪個額度桶見底。
+5. ⭐⭐ **共享額度視窗會放大故障**：9 個 agent 共享同一個 5h Token Plan 視窗，
+   任一 agent 的密集排程都會燒穿全機的額度 ⇒ 治理對象應是「全機總量」而非「單一 job」。
+6. ⭐⭐ **額度耗盡是會自癒的**：視窗重置（08:08 / 14:10）後會短暫恢復 ⇒ 觀察時間太短容易誤判為「已修好」，
+   必須追完整 5h 視窗的遞減軌跡才能確認。
+
+---
+
+## 📌 七、下一輪（rev27）待辦
+
+1. ⭐⭐⭐ **驗證 #1/#2/#3 是否被 Linder 執行**：
+   - `openclaw cron list` 的 Model 欄位是否出現 `minimax/MiniMax-M3`
+   - 08:31 後的 slow-429 率是否從 100% 回落
+   - **fast-429 是否回歸**（目前末筆 08:11:59，已 10h30m 空白）⇒ 這是最灵敏的「通道恢復」指標
+   - log 內是否還有新的 `Billing route changed` 事件（若仍自動改寫 ⇒ #2 未解）
+2. ⭐⭐ **追 `Billing route changed` 的觸發條件**：runtime 為何偏好 subscription/OAuth？
+   是否有設定可鎖定計費路由（例：provider 層 `billing` / `subscription` 偏好開關）？
+   ⚠️ `openclaw models auth *` 為 offline-only（需 owner 停 gateway）⇒ 無人值守時段不執行。
+3. ⭐⭐ **追 Token Plan 5h 視窗的燒穿速率**：估算 9 個 agent 共 26 job 每小時消耗多少 %，
+   據此反推「充值」是否足以撐過高峰期，或必須靠 #7 stagger 治理。
+4. **族群D/E（timeout+dns）**：DNS drop-in 維持有效（最後 01:18:32 / 01:04:56）。
+5. **openai 備援**：仍是 `credit_balance_exhausted`（live 實測 429）⇒ 恢復前全機無跨產品備援。
+6. **待 Linder 提報**（8 項，見上）：①切回 metered minimax ②阻止 Billing route 自動改寫 ③充值 Token Plan/Credits ④恢復 openai ⑤roaringmoon session ⑥密集排程 ⑦stagger ⑧OAuth/NTP。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程。本輪**未改**（rowlet 慢拒 4 筆全在 08:11 前的 metered 通道；portal 時代 rowlet 亦未單獨受害）。
+- ❌ **其他 agent 的 job（mrmime / roaringmoon / picturecat / celesteela / charizard / greninja / flaaffy…）屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth / billing / credential 層不可自行改。**本輪未改 config 層，credential 全唯讀。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root（使用者 drop-in 已自行修好 TimeoutStopSec）。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

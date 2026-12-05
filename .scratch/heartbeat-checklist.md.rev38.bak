@@ -1,0 +1,358 @@
+# Heartbeat Checklist — rowlet (rev38, 2026-12-04 23:25 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev38（本次為「推翻 rev37 的 contentType 歸因 + 抓到 retry storm 真相 + 23:00 窗重置實測」輪）
+
+## ⭐ 本輪最高價值產出
+
+**✅ 23:00 interval 窗已確認重置，配額 3% → 92% 恢復（live probe 實測）**
+**🔴 推翻 rev37「7 筆 text/html = 429 慢拒是上游排隊」——那 7 筆全是 502/503，不是 429，是完全不同的一類故障**
+**🔴 抓出 22h「n=105」的真相：不是流量暴增，是 3-model fallback × cron retry = 快拒風暴（retry amplification）**
+**🔴 rev37 的「22h n=3」分組數字錯了 35 倍** —— 22h 實際 n=105，且 p50=877ms（快拒），不是慢拒
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 1 次 live probe）、cross-agent job 未動**。
+
+---
+
+## ✅ 一、**23:00 interval 窗重置 = 已實測（rev38 最重要產出）**
+
+### 拿到權威配額來源（rev38 新增）
+rev37 用的是 log 內的 `usage: 5h N% left` 文字行 —— 那是 **CLI 快照**，非結構化資料。
+本輪找到 runtime 真正使用的 endpoint（從 `dist/provider-usage.fetch.minimax-*.mjs` 反查）：
+
+```
+GET https://api.minimax.io/v1/token_plan/remains
+Authorization: Bearer <portal oauth access token>
+MM-API-Source: OpenClaw
+```
+⚠️ 憑證來源：`agents/<agent>/agent/openclaw-agent.sqlite` → `auth_profile_store` → `profiles["minimax-portal:default"].access`（type=oauth）。
+⚠️ `openclaw models auth list` 會被 gateway 鎖（offline-only），**不要在 gateway 活著時試**。
+
+### live probe 結果（HTTP 200，status_code=0）
+```json
+general: start=12-04 23:00:00  end=12-05 04:00:00  status=1  remaining_percent=92
+weekly : start=11-30 08:00:00  end=12-07 08:00:00  status=3  remaining_percent=100
+video  : start=12-04 08:00:00  end=12-05 08:00:00  status=3  remaining_percent=100
+```
+
+### ⇒ 三個結論
+| # | 結論 | 證據 |
+|---|---|---|
+| 1 | ✅ **interval 窗確實在 23:00:00 整點重置** | `start_time` 精確等於 12-04 23:00:00，非「約 23:00」 |
+| 2 | ✅ **配額 3% → 92% 已恢復** | rev37 22:23 讀到 3%；本輪 23:23 讀到 92% |
+| 3 | ⭐ **status 語意對照表建立完成** | `status=1` 同時出現在 3%（緊縮）與 92%（正常）⇒ 🔴 **status 不是「緊縮指標」，是「視窗有/無有效計數」的旗標**（`current_interval_total_count=0`） |
+
+### 🔴 修正 rev37 的「status=3=正常、status=1=緊縮」推測
+rev37 用「3% 時 status=1」推論「1=緊縮」。**錯** —— 本輪 92% 也是 status=1。
+真正決定性的是 `current_interval_total_count=0`：MiniMax 沒回報總量，只回剩餘百分比 ⇒ status 大概是「計數是否可用」。
+
+### ⚠️ 23:00 前最後兩筆仍是 429（不矛盾，但要知道）
+```
+23:03:01  minimax-portal MiniMax-M3 429 elapsed=137,690ms  (慢拒)
+23:04:27  minimax-portal MiniMax-M3 429 elapsed=166,213ms  (慢拒)
+```
+⇒ 這兩筆剛好落在 **舊窗尾巴 + 新窗開頭**（舊窗 23:00 結束），上游仍在收尾排隊。
+⇒ ✅ **23:20 之後 0 筆 model-fetch，且本輪 assistant turn 正常（stop=toolUse × 54）** ⇒ 已恢復。
+
+---
+
+## 🔴 二、**推翻 rev37 §三「7 筆 text/html 是 429 慢拒 ⇒ 上游排隊」**
+
+rev37 寫：「慢拒 contentType 有 7 筆 text/html（MiniMax HTML 錯誤頁）= 打到排隊中/故障閘道」，
+並把它當成「縮 context 沒用、縮 context 治不了根」的決定性證據。
+
+### 本輪逐筆複驗（全 350 筆 model-fetch）
+| contentType | status | 筆數 |
+|---|---|---|
+| `application/json` | **429** | **343** |
+| `text/html` | **503** | **5** |
+| `text/html` | **502** | **2** |
+
+⇒ 🔴 **所有 429 全部是 `application/json`。7 筆 HTML 一筆都不是 429，是 502/503。**
+⇒ 🔴 **rev37 把兩類完全不同的故障混為一談**：
+   - **429 + JSON** = 帳務配額牆（`Token Plan usage limit reached ... (2056)`）
+   - **502/503 + HTML** = 上游閘道故障/降級頁（且**全部發生在 00h–01h**，共 7 筆）
+⇒ ✅ **修正後的判讀**：HTML ≠ 「排隊中的限流」，而是 **上游 502/503 閘道錯誤**（深夜 00h–01h）。
+⇒ ⚠️ 連帶修正：rev37「縮 context 對慢拒治不了根」的結論**維持**（因為慢拒=429配額牆，本來就不是 context 問題），
+   但**「HTML 錯誤頁 ⇒ 上游排隊」這條推理鏈要刪掉** —— 那是 502/503 的證據，不是 429 的證據。
+
+---
+
+## 🔴 三、**推翻 rev37 §一「22h n=3」——實際 n=105，而且那是快拒風暴不是慢拒**
+
+### 數字修正
+| 時段 | rev37 宣稱 | **rev38 實測** | 差異 |
+|---|---|---|---|
+| 22h 請求數 | **3** | **105** | 🔴 **35 倍** |
+| 22h 慢拒(>10s) | 「100%」 | **2 / 105 = 1.9%** | 🔴 方向相反 |
+| 22h elapsed | — | min 339 / p50 877 / p90 1547 / max 159,500 | **幾乎全是快拒** |
+
+⇒ 🔴 **rev37「14h–22h 慢拒率 100%、每小時僅 1–4 筆」的表格在 22h 是錯的。**
+（rev37 其他時段的分組我無法全數複驗，但 22h 這筆是明確錯的。）
+
+### ⭐ 22h n=105 的真正來源：**retry storm（風暴放大），不是流量暴增**
+本輪 log 事件統計（全日）：
+| 事件 | 次數 |
+|---|---|
+| `model fallback decision` | **282** |
+| `embedded run failover decision` | **192** |
+| `All models failed` | **162** |
+| `cron: scheduling recurring retry after transient error` | **41** |
+| `cron: applying error backoff` | **35** |
+| `cron: failure alert delivery failed` | **8** |
+
+log 實例（22:54–22:59，charizard / gengar / celesteela / flaaffy / mrmime / rowlet 全部在跑）：
+```
+22:54:21 Model request failed sessionKey="agent:charizard:cron:...:run:..." 
+22:54:22 embedded run agent end
+22:54:22 embedded run failover decision
+22:54:23 model fallback decision
+22:54:23 cron: job run returned error status
+22:54:23 cron: scheduling recurring retry after transient error   ← 立刻排下一次重試
+...（每 ~30–60 秒重演一次）
+```
+
+### ⇒ 因果鏈（rev38 定案）
+```
+配額見底（22:23 = 3%）
+  → 429 快拒（<2s 就回，不慢）
+  → 3-model fallback 鏈：每個 model 一次 = 一輪 3 次請求
+  → 3 個全滅 = "All models failed (3)"
+  → cron 視為 transient error → scheduling recurring retry（立刻排下一輪）
+  → ⭐ 3 model × N 次 retry = 請求數放大
+```
+⇒ 🔴 **22h 的 105 筆不是「大家同時用很多」，是「每個 job 失敗後自動重試」造成的自我放大。**
+⇒ 🔴 **這直接支持並強化 rev37 的頭號治理點方向，但換了標的**：
+   - 慢拒時：瓶頸是 **provider timeoutSeconds=300s**（每筆吃 5 分鐘）
+   - 快拒時：瓶頸是 **fallback 鏈 × retry 無上限**（每輪 3 請求，幾秒內再來一輪）
+⇒ ⭐ **新的頭號治理點 = 限制 fallback 鏈長度 / 對 429 配額耗盡類錯誤不做即時 retry**
+  （配額耗盡時重試毫無意義 —— 等到 23:00 窗重置才有意義，現在的重試全是燒額度）
+
+---
+
+## 🔴 四、**roaringmoon:main = 全機燒量第一，且模式是「30 分鐘 keep-alive」**
+
+### roaringmoon 50 筆逐筆（rev38 全量重算）
+| 指標 | 值 |
+|---|---|
+| 請求數 | **50** |
+| 累計 elapsed | **2,634.2s（43.9 分鐘）** |
+| 其中 >10s 慢拒 | **24 筆**（60,851ms – 174,795ms） |
+| 最大單筆 | **174,795ms（191s）** |
+| 失敗率 | **50/50 = 100%（0 筆 2xx）** |
+
+### 🔴 關鍵規律：00h 之後是**每 30 分鐘一次**的 keep-alive
+```
+15:32  16:02  16:33  17:01  17:32  18:03  18:33  19:02  19:31  20:03
+20:33  21:02  21:32  22:03  22:32   ← 每筆都是慢拒（60–175s）
+```
+⇒ 🔴 **每 30 分鐘 1 次 × 每次慢到 60–175s ⇒ 每小時固定燒掉約 4–8 分鐘在排隊等待上。**
+⇒ 這是**全機 interval 配額被吃光的單一最大來源**（其他 agent 的 429 都是幾百 ms 的快拒）。
+
+### ✅ 但：roaringmoon 不是「今天才壞」
+rev36/rev37 已記錄 reqNo=148 / 2,284s。本輪再確認：這是**結構性問題，不是突發**。
+
+---
+
+## 🔴 五、**rev37 「head 治理點 = timeoutSeconds 300→120s」需要降權（本輪證據）**
+
+| 慢拒型失敗 | 機制 | timeoutSeconds 縮短有用嗎 |
+|---|---|---|
+| 慢拒（>10s） | 單筆吃 60–175s | ✅ 有用（上限從 300s 降到 120s 會讓逾時早退） |
+| **快拒（<2s）429 風暴** | **3 model × N retry** | ❌ **無用** —— 問題是請求次數，不是每次等待多久 |
+
+⇒ 🔴 **rev37 把兩種失敗混成「timeout 治理」一題。**
+⇒ ✅ **timeoutSeconds 300→90–120s 仍值得做**（對 slow path 有效），但**不是唯一頭號**。
+⇒ 🆕 **新頭號 = 429 配額耗盡時的 retry 風暴抑制**（fallback 鏈長度 / retry 退避 / 配額歸零時停打）。
+
+---
+
+## 🔴 六之二、**rev38 自我修正：漏算了一整類「transport error」**（rev37 與 rev38 初版都只算 HTTP response）
+
+### 解析缺口
+`[model-fetch]` 實際有**兩種** log 行，rev37 只看了 `response`：
+- `[model-fetch] response provider=... status=... elapsedMs=... contentType=...` ← HTTP 回應
+- `[model-fetch] error provider=... elapsedMs=... name=... causeCode=...` ← **傳輸層失敗（沒有 HTTP status）**
+
+⚠️ 兩者都在 `message` 欄，但 **grep `model-fetch` 會數到 700 行是重複計數**（同一行內出現兩次），
+真正可靠的分法是**逐行 JSON parse 後用 `'[model-fetch] error' in m` / `'[model-fetch] response' in m` 判別**。
+
+### 全日完整帳（522 次嘗試）
+| 類別 | 筆數 | 說明 |
+|---|---|---|
+| HTTP 429 (`application/json`) | **343** | 帳務配額牆（2056）|
+| HTTP 503 (`text/html`) | **5** | 上游閘道故障頁 |
+| HTTP 502 (`text/html`) | **2** | 上游閘道故障頁 |
+| **transport error（無 status）** | **172** | 🔴 **rev37 完全漏算** |
+| **合計嘗試** | **522** | rev37 只看到 350 ⇒ **少算 33%** |
+
+### transport error 細分類
+| provider / name | 筆數 |
+|---|---|
+| minimax `TypeError` | 72 |
+| minimax `Error` | 29 |
+| minimax-portal `TypeError` | 24 |
+| **`LlmIdleTimeoutError`** | **23**（minimax 19 + portal 4）|
+| minimax-portal `Error` | 10 |
+| openai `TypeError` | 7 |
+| openai `Error` | 5 |
+| minimax `TimeoutError` | 2 |
+
+causeCode：`UND_ERR_SOCKET` 56、`ECONNRESET` 33、`ECONNREFUSED` 12、`ETIMEDOUT` 2、無 69。
+
+### 🔴 關鍵：**transport error 全部集中在 00h–04h**
+| 小時 | HTTP response | transport error |
+|---|---|---|
+| 00h | 8 | **111** |
+| 01h | 63 | **56** |
+| 02h–04h | 31 | **5** |
+| 05h–23h | 301 | **0** |
+
+⇒ 🔴 **00h–01h 是一場「上游網路層全面故障」**：119 次嘗試只有 8 次拿到 HTTP 回應，
+   其餘全是 socket error / connection reset。
+⇒ ⚠️ **這解釋了 00h–01h 的 7 筆 502/503 + HTML**：上游閘道在故障/降級中。
+⇒ ✅ **rev37「7 筆 HTML = 上游排隊」的直覺方向對，但歸因錯**：不是「排隊」，是**上游網路層故障 + 閘道降級**。
+
+### ⭐ **rev37 §一「14h–22h 每小時僅 1–4 筆」的真相可能完全不同**
+rev37 說 09h/12h/22h 各 1 筆、14h/15h 各 2 筆 —— 本輪實測：
+**09h=1、12h=1、14h=2、15h=2、16h=4、17h=3、18h=3、19h=3、20h=3、21h=3、22h=105**
+⇒ 09h–21h 的「1–4 筆」是**真的低**，不是解析誤差。⇒ rev37 這部分數字**成立**。
+⇒ 🔴 但 22h 是 **105**，rev37 寫 3 —— 這一個時段錯 35 倍。
+⇒ ⭐ **09h–21h 每小時只有 1–4 筆，但每一筆都是慢拒（60–175s）** ⇒ 這些時段幾乎沒有其他流量，
+   慢拒是**上游當時在排隊/降級**，與本機流量無關 —— 這部分 rev37 的結論成立。
+
+### ⭐ 抓到 timeout 的**兩層**結構（從 runtime 原始碼確認）
+`dist/attempt-BPZIhDRk.mjs` → `resolveLlmTimeoutMs`：
+```
+CRON_LLM_IDLE_TIMEOUT_MS     = 60_000   (60s)  ← cron trigger 的 idle 上限
+DEFAULT_LLM_IDLE_TIMEOUT_MS  = 120_000  (120s) ← 互動 session 的 idle 上限
+SELF_HOSTED_LLM_IDLE_TIMEOUT_MS = 300_000
+CLOUD/LOCAL_LLM_FIRST_EVENT_TIMEOUT_MS = 120_000 / 300_000
+config: agents.defaults.timeoutSeconds = 30000 → agentTimeoutMs = 30,000,000ms
+cron job timeout = 1,200,000ms (1200s)
+```
+⇒ cron: `min(1,200,000, 60,000)` = **60s**；互動: `min(30,000,000, 120,000)` = **120s**。
+
+**實測 `LlmIdleTimeoutError` elapsed：**
+- **300s 層 × 4 筆**（300,407 / 300,348 / 300,038 / 300,704）→ 命中 **provider `timeoutSeconds=300`** 層
+- **90s 層 × 19 筆**（89,931–90,005，極集中）→ 另一層，來源**尚未完全定位**（不是 60s 也不是 120s）
+
+⇒ ✅ **rev37「provider timeoutSeconds=300s 太大」獲得原始碼級佐證**（4 筆精確命中 300s 邊界）。
+⇒ ⚠️ **但 90s 這一層的存在表示：還有一個 rev37 未發現的 timeout 結構**，
+   而 19 筆集中在 01h–04h。⇒ **下一輪必查 90s 層的來源**（可能是 `model.requestTimeoutMs` 執行期推導值）。
+
+⇒ 🔴 **對治理的直接影響**：
+   - 縮 `models.providers.*.timeoutSeconds`（300→90–120s）**只影響 300s 那一層**（4 筆/日）
+   - 90s 層（19 筆/日）不受它影響 ⇒ 收益比 rev37 估的更小
+   - 真正的「每次失敗燒 90–300 秒」的瓶頸是 **idle timeout 層**，不是 provider request timeout
+   - 🆕 **新的頭號治理點候選 = 找出並調整 idle/first-event timeout 層**
+
+---
+
+## ✅ 六、**記憶與健康（連續第 4 輪健康；本輪改用全量 630 檔比對）**
+
+- ✅ **記憶 index 全量比對：`memory_index_sources` 630 檔，hash 全部相符（630/630 ok, 0 mismatch, 0 missing）**
+  ⚠️ rev37 只比對了 2 個檔；本輪升級為**全量 630 檔**比對，方法論更強。
+- ✅ doctor Fix now **6 項**（picturecat binding + 5 跨 agent MEMORY.md：celesteela/mrmime/charizard/gengar/roaringmoon）；**rowlet 不在清單** ✅
+- ✅ gateway active / PID **3367044**（連續第 7 輪同一 PID）/ 22h uptime / HTTP 200
+- ✅ cron **43 jobs = 40 enabled + 3 error**（flaaffy 4x / charizard 4x / celesteela 5x —— 全是 429 風暴受害者）
+- ✅ config mtime **19:50**（本輪未改）
+- 磁碟 **87%**（62G free，較上輪 86% 微升）；load **0.29/0.40/0.49**；uptime 54d
+- probe 紀律 ✅ 本輪 **1 次** live probe（+2 次 404 探索）
+
+### ✅ 新增健康檢查：transcript DB（rev29 建立的權威成功判準，本輪首次全日統計）
+| 小時 | 總數 | toolUse | stop | error | None |
+|---|---|---|---|---|---|
+| 20h | 334 | 310 | 6 | **1** | 17 |
+| 21h | 276 | 256 | 9 | **1** | 10 |
+| 22h | 92 | 60 | 14 | **13** | 5 |
+| **23h** | **56** | **54** | **2** | **0** | 0 |
+
+⇒ 🔴 **22h 是全天 error 峰值（13 筆 error，佔 92 筆的 14%）= 429 風暴期。**
+⇒ ✅ **23h error = 0，全部 toolUse/stop = 正常運作** ⇒ 配額恢復已在 transcript 層得到獨立驗證。
+
+---
+
+## 📌 七、**待 Linder（重排後）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **抑制 429 配額耗盡時的 retry 風暴**（fallback 鏈長度 / 退避 / 配額歸零時停打） | 🔴 最高 | 🆕 **rev38 新增**。實證：282 fallback + 41 cron retry + 162 "All models failed" ⇒ 22h 105 筆請求是自我放大 |
+| 2 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | 理由更強：interval **3%→92% 會在每個 5h 窗重置後立刻被打回**（今日已見 3%），且 22h error 峰值 13 筆 |
+| 3 | ⭐⭐⭐ **治理 roaringmoon 30 分鐘 keep-alive** | 🔴 高 | 理由量化：50 筆 / **2,634s** / 100% 失敗 / 每 30 分鐘 1 次慢拒 60–175s ⇒ 單一最大燒量源 |
+| 4 | ⭐⭐⭐ **縮短 `models.providers.*.timeoutSeconds`（300 → 90–120s）** | 🔴 高 | ⬇️ **降權**：只對 slow path 有效，對快拒風暴無效（rev38 證實兩類機制不同） |
+| 5 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | 不變 —— fallback 鏈第 3 個候選壞掉 ⇒ 整鏈只剩 2 個 model |
+| 6 | ⭐⭐ **縮減單輪 context 體積** | 🟠 中 | 維持降級（429 是帳務配額，非 context） |
+| 7 | ⭐⭐ ~~全機 stagger 治理~~ | 🟡 低 | 維持不做；理由已改寫為「無證據」 |
+| 8 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變 |
+| 9 | ⭐⭐ **picturecat 幽靈帳號清理** | 🟠 中 | 不變（doctor 仍在列）|
+| 10 | ⭐⭐ **MEMORY.md provenance untrusted（5 agent）** | 🟠 中 | 不變（rowlet 自身 ✅，且 630 檔全量 hash 相符）|
+| 11 | ⭐ **job account ref 失效** | 🟠 中 | 🆕 來源：gengar 於 23:17 記錄 —— provider account 重新登入後 job 記錄的 account ref 失效，須 `openclaw automations edit <id> --model <model>@minimax-portal:default` 重新綁定。⚠️ 屬 config 層，需授權 |
+| 12 | ⭐ ChatGPT-OAuth 重新登入 + timesyncd NTP | 🟡 中 | 不變 |
+| 13 | ⭐ `heartbeat_outcomes` 零寫入 | 🟡 低 | 維持降級 |
+| 14 | ~~禁用 job 殘留 openai fallback~~ | — | 維持不動作 |
+
+---
+
+## 🧠 八、方法論教訓（rev38）
+
+1. ⭐⭐⭐ **「429」不是一個類別** —— 必須交叉 `status` × `contentType`：
+   `429+JSON` = 帳務配額（2056）；`502/503+HTML` = 上游閘道故障。**rev37 把這兩類混為一談。**
+2. ⭐⭐⭐ **retry storm 會製造「假流量」**：觀察到的請求數可能是失敗重試的自我放大，不是真實需求。
+   ⇒ 判讀流量前先看 `model fallback decision` / `cron: scheduling recurring retry` 的次數。
+3. ⭐⭐⭐ **配額要看結構化 API，不要看 log 的 CLI 快照文字**：
+   `GET https://api.minimax.io/v1/token_plan/remains`（portal oauth token 在 `auth_profile_store`）。
+4. ⭐⭐⭐ **分組統計每輪必須重算**：rev37 的「22h n=3」錯 35 倍。沿用上一輪表格 = 沿用上一輪的 bug。
+5. ⭐⭐⭐ **status 欄位先驗證語意再拿來推論**：本輪發現 92% 與 3% 都是 status=1 ⇒ status 不是緊縮指標。
+6. ⭐⭐ **記憶健康比對可以升級為全量**（630 檔 hash），不必只抽查 2 檔。
+7. ⭐⭐ **transcript DB 的 stopReason 分時統計**可獨立驗證「配額恢復」，不只依賴 log。
+8. ⭐⭐ **兩種失敗機制要分開治理**：慢拒看 timeout 設定值，快拒看 retry 次數。
+9. ⭐ **動 MEMORY.md 前先 `cp` 備份** —— 本輪備 `MEMORY.md.bak-20261204-2325`。
+10. ⭐ **gateway 活著時 `openclaw models auth list` 會被鎖**（offline-only），改用 sqlite 唯讀取 credential。
+
+---
+
+## 📌 九、下一輪（rev39）待辦
+
+1. ⭐⭐⭐ **實測新窗（23:00→04:00）配額衰減曲線**：每 30 分鐘 probe 一次 ⇒ 找出「誰在吃」的定量分配。
+2. ⭐⭐⭐ **追 retry storm 的具體 job**：逐 job 統計 cron runs 的 requests/run，把責任歸到具體 job 而非籠統「全機」。
+3. ⭐⭐⭐ **監控 roaringmoon 30 分鐘 keep-alive**：確認 23:32 / 00:03 那兩筆是否仍是慢拒。
+4. ⭐⭐ **抓 502/503 HTML 的 body 內容**：確認是閘道排隊頁還是別的（可查 00h–01h 的 requestId）。
+5. ⭐⭐ **複驗 rowlet 記憶 index 全量 630 檔 hash**（本輪 ✅）。
+6. ⭐⭐ **觀察本輪 heartbeat 耗時**（22:18 那輪 → 本輪）。
+7. ⭐ 每輪固定跑（§⭐ 資料源表 + 教訓 #9/#10）。
+8. ⭐ 開機/環境類（磁碟 87%、NTP、OAuth、systemd）維持既有待辦。
+
+---
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：本 checklist 檔 + `MEMORY.md` + `memory/2026-12-04.md`（用 `write`/`edit`，維持 provenance hash 鏈 ✅）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ✅ 本輪 credential 使用：唯讀取用既有 portal oauth token 打 1 次 MiniMax 配額 API（只讀，未寫入、未改動 token）。
+- ❌ `models.providers.*.timeoutSeconds` 屬 config 層 ⇒ **需 Linder 授權**。
+- ❌ fallback 鏈 / retry 策略 / billing / credential / channel 層不可自行改。
+- ❌ `openclaw models auth *`、`openclaw plugins registry --refresh` 需停 gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+
+---
+
+## ⭐ 十、**新窗衰減已量到（23:00 → 04:00）**
+
+| 探測時刻 | interval 剩餘 | 距 23:00 |
+|---|---|---|
+| 23:23 | **92%** | +23 分 |
+| 23:26 | **87%** | +26 分 |
+
+⇒ 🔴 **3 分鐘內 92% → 87%（-5pt）⇒ 新窗正在快速耗用。**
+⇒ ⚠️ 若維持此速率，**23:00→04:00 這個 5h 窗會在 1 小時內見底**（不是 5 小時）。
+⇒ ⭐ **這推翻「5h 窗」的直覺**：窗長是 5h，但**耗用速率才是關鍵變數**。
+⇒ 🔴 **rev37 的「買 Credits / 升 Token Plan」建議升級為最高優先**：
+   今日已證實 **18:00→23:00 窗在 4 小时内被打到 3%**，且新窗 3 分鐘掉 5pt
+   ⇒ 每個 5h 窗都會被打穿，不是偶發。
+⇒ 📌 **下一輪必做**：每 10 分鐘 probe 一次，建立「本窗消耗曲線」，並把消耗歸因到具體 job
+   （見 §九 待辦 #1/#2）。

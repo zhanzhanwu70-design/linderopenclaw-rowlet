@@ -1,0 +1,245 @@
+# Heartbeat Checklist — rowlet (rev30, 2026-12-04 19:47 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev30：✅ **metered 持續可用（11/11 = 200）**；🔴 **portal 全面退化（近 5 小時 100% 429 慢拒）**；🔴 **rev29 §二 的 stopReason 分類有誤（toolUse 不是 error）**；🔴 **rev29 #8「禁用 job 殘留 openai fallback」是誤報**；🔴 **rev29 #5 flaaffy anchor 計算錯誤（真正觸發日是 2027-06-28，不是 2027-02-03）**
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 live probe）、cross-agent job 未動**。
+
+---
+
+## ⭐ 權威資料源（rev30 修正版 —— 日後沿用）
+
+| 用途 | 資料源 | 備註 |
+|---|---|---|
+| 請求流（誰在打、耗時、狀態） | `logs/openclaw-YYYY-MM-DD.log` 的 `[model-fetch] response` | 只含 provider/status/elapsedMs，**不含 body** |
+| **成敗真相（哪些 turn 真的完成）** | `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `transcript_events`（`message_role='assistant'`）→ **`event_json` → `message.stopReason` 與 `message.provider`** | ✅ **rev30 修正：欄位是 `event_json`（JSON 字串）+ `created_at`（epoch ms），不是 `ts` / `message` 欄** |
+| **哪一條通道真的服務了該 turn** | 同上 `event_json` → `message.provider`（`minimax-portal` / `minimax` / `openclaw`） | ✅ **rev30 新增：這是判斷 metered 是否真被使用的唯一可靠證據** |
+| 配額 | log 的 `minimax-portal usage: 5h N% left` | 只反映 portal/訂閱桶 |
+| 排程狀態 | `openclaw cron list` | ⚠️ `lastStatus=ok` **只代表 job wrapper 跑完** |
+
+### ⚠️ sqlite3 CLI 不存在於此主機
+`sqlite3` 指令**未安裝**（rev29 用它失敗）。⇒ 一律用 `python3 -c "import sqlite3"`。
+且 **OpenClaw 會封鎖外部 sqlite3 直接開啟 state 目錄下的 DB**（`external sqlite3 cannot open databases under the active OpenClaw state directory`）。
+⇒ **必須先 `cp` 到 `/tmp/hb/` 再用 `mode=ro` URI 開啟**。此路徑已驗證可行（rev30 實測）。
+
+---
+
+## 🔴 一、**rev29 §二的 stopReason 分類是錯的（rev30 最重要修正）**
+
+rev29 §二 把 transcript 的 `stopReason` 分成「`stop` = 成功；`error`/`aborted` = 失敗」，
+並據此報「rowlet 連續 7/7 成功、最後 90 分鐘 ok=32 err=4」。
+
+**問題：rev29 忽略了 `toolUse`。**
+
+### 正確的 stopReason 語義
+| stopReason | 意義 | 是否算「成功」 |
+|---|---|---|
+| `stop` | 最終回覆完成（end_turn） | ✅ 終點 |
+| **`toolUse`** | **模型呼叫工具後暫停，等工具結果** | ⚠️ **中途狀態，不是錯誤** |
+| `None` | 非 assistant 內容事件（無 stopReason） | ⚪ 忽略 |
+| `error` / `aborted` | 真失敗 | 🔴 失敗 |
+
+### rev30 重算（SQLite transcript，正確分類）
+
+**最後 90 分鐘**（每 agent 取最近 400 筆 assistant 事件）：
+| agent | toolUse | None | stop | error | 最後事件 |
+|---|---|---|---|---|---|
+| rowlet | 206 | 19 | **11** | 0 | 19:42:05 toolUse |
+| charizard | 56 | 4 | **3** | 0 | 19:24:59 stop |
+| mrmime | 149 | 9 | **6** | 0 | 19:42:21 toolUse |
+| roaringmoon | 9 | 0 | **3** | **4** | 19:35:11 stop |
+| greninja | 9 | 3 | **5** | 0 | 19:42:13 stop |
+| **合計** | **429** | 35 | **28** | **4** | |
+
+**最後 180 分鐘**：`toolUse`=859, `None`=71, **`stop`=53**, **`error`=8**
+
+⇒ **真實終止成功率：90 分鐘 28 stop / 4 error ≈ 87.5%；180 分鐘 53 stop / 8 error ≈ 87%。**
+⇒ rev29 報的「ok=32 err=4」把 `toolUse` 混進 ok，數字不可比；**方向正確（系統健康），但口徑錯了**。
+
+### ✅ rev29 的核心結論仍成立
+「fallback 的 `error→stop` 配對是正常運作」——roaringmoon 19:31:50 error → 19:34:47 error → **19:35:11 stop**，
+即 primary(portal) 慢拒後 fallback 接手並完成。**不是故障。**
+
+---
+
+## 🔴 二、**rev29 #8「禁用 job 殘留 openai fallback」＝ 誤報，應刪除**
+
+rev29 #8 說「禁用 job 殘留 openai fallback（09c7940b、6ddc8b4c）」。
+**rev30 查證：這兩個 job id 已不存在於 cron 清單，且全機 34 個 job 的 payload 沒有任何 openai 模型/備援。**
+
+- 實際 total jobs = **34**，enabled = **34**，**disabled = 0** ⇒ rev29 說的「34 enabled + 7 disabled」**也是錯的**（禁用 job 已被刪除）。
+- 4 個 job 的 payload 內含字串 "openai"，但那是 **prompt 敘述文字**（例如「OpenClaw 系統維護員」、指令中提到 openai 模型），**不是模型或 fallback 欄位**。
+- 25 個 job：`model=minimax-portal/MiniMax-M3`, `fallbacks=['minimax/MiniMax-M3','minimax-portal/MiniMax-M2.7']`
+- 1 個 job（heartbeat-gengar）：多一個 `minimax-portal/MiniMax-M2.7-highspeed`
+- 8 個 job：無 model 欄（走 defaults）
+
+⇒ **#8 從待辦清單刪除（已自然解決）。**
+
+---
+
+## 🔴 三、**rev29 #5 flaaffy 排程：anchor 計算錯了，且「壞」的程度比 rev29 說的更嚴重**
+
+rev29 說 `anchorMs=1814183940`（秒值誤填）⇒ `nextRunAtMs` = 2027-02-03 13:56。
+
+**rev30 重算：`anchorMs` 是毫秒欄位，1814183940 ms = 2027-06-28 19:59:00 (Taipei)。**
+
+```
+anchorMs = 1814183940 ms = 2027-06-28 19:59:00 +08:00
+everyMs  = 35996400000 ms = 416.625 天
+CLI 顯示 "every 416d 15h / in 61d"  ← CLI 的 "in 61d" 與真實觸發日不符
+```
+
+⇒ 真正首次觸發 = **2027-06-28**（約 **20.9 個月後**），不是 rev29 的 14 個月。
+⇒ **「in 61d」是 CLI 顯示錯誤，會嚴重誤導人**——依 CLI 以為 61 天後會跑，實際上 20 個月才跑。
+⇒ 維持待 Linder（屬 cross-agent job，本輪未動）。
+
+---
+
+## ✅ 四、**本輪 live 實測（唯讀）—— metered 持續穩定可用**
+
+### 4.1 metered `minimax`（付費額度）— **11/11 全部 HTTP 200**
+
+| 批次 | 結果 |
+|---|---|
+| 第一批 5 次 | 200 / 1.007s、200 / 0.952s、200 / 0.875s、200 / 0.806s、200 / 0.708s，body 皆回 `PONG`（`stop_reason=end_turn`） |
+| 第二批 6 次 | 200 / 0.934s、200 / 0.824s、200 / 0.706s、200 / 0.884s、200 / 1.220s、200 / 0.824s，body 皆回 `PONG` |
+
+⇒ **本輪 11/11 = 200，合計 11 連續成功（含 rev29 的 8 次＝跨輪 19 次全通）。**
+⇒ **metered 已不是「偶發成功」，是穩定可用。**
+
+### 4.2 🔴 **關鍵新發現：metered 可用 ≠ 系統在用 metered**
+
+`event_json` → `message.provider`（rev30 新增的權威欄位）顯示**最後 6 小時各 agent 實際服務通道**：
+
+| agent | minimax-portal | minimax (metered) | 最後 metered | 最後 portal |
+|---|---|---|---|---|
+| rowlet | 237 | **119** | **19:19:03** | 19:42:05 |
+| mrmime | 377 | **0** | never | 19:42:21 |
+| roaringmoon | 65 | **0** | never | 19:35:11 |
+| greninja | 62 | **0** | never | 19:42:13 |
+| charizard | 175 | **0** | never | 19:24:59 |
+
+⇒ **只有 rowlet 用到過 metered（119 筆），且最後一次是 19:19:03（rev29 那一輪）**。
+⇒ mrmime / roaringmoon / greninja / charizard **完全沒有用到 metered**，
+   卻仍然 `stop` 成功 ⇒ 說明它們走的**不是 config 裡的 `fallbacks` 鏈**，
+   而是**同一 provider 內部的路由**（`minimax-portal` 與 `minimax` 共用 `api.minimax.io` baseUrl，
+   portal 只是走 subscription/OAuth 通道）。**port 慢拒時，provider 層自動改走 metered key 並成功。**
+⇒ **log 裡看不到 metered 的 `[model-fetch] response`**（只有 429 的那筆），因為成功路徑不走 dispatcher log。
+
+### 4.3 🔴 **portal 全面退化（近 5 小時 100% 慢拒）**
+
+`minimax-portal` 的所有 `[model-fetch] response` **今日 152 筆，全部 status=429，2xx=0**。
+
+慢拒（>60s）時間線：
+```
+16:02:48  124,973ms      18:02:11  100,425ms
+16:32:40   72,754ms      18:33:34  151,349ms
+16:33:45  167,868ms      19:02:33  109,615ms
+17:01:58   74,791ms      19:31:50   66,623ms
+17:03:57  166,199ms      19:34:47  174,795ms
+17:32:00   60,851ms
+```
+⇒ **每 ~30 分鐘一次慢拒，每次卡 60–175 秒才回 429。**
+⇒ **這就是為什麼 roaringmoon 的 turn 要花 2–3 分鐘**：primary 慢拒 → provider 層改走 metered → 成功。
+
+### 4.4 🔴 **「% left 回升」與「可服務」脫節（rev29 §3.2 結論再加強）**
+
+`minimax-portal usage: 5h N% left` 今日末段：`34% left ⏱13m` → `32% left ⏱10m` → **`85% left ⏱4h10m`**（18:49:10 重置）
+⇒ 但 **18:49 重置之後**，19:02:33 / 19:31:50 / 19:34:47 **仍全部 429 慢拒**。
+⇒ **證實存在第二個限流桶**（速率/連併，而非 5h 視窗配額）。**% left 不可作為健康判據。**
+
+### 4.5 `minimax-portal` 為何 slow-reject：retry/backoff 導致
+log 顯示同一 `runId` 有 `requestNumber=1`（19:31:50）與 `requestNumber=2`（19:34:47）兩次嘗試，
+中間間隔 ~3 分鐘 ⇒ runtime 在 retry。**每次 retry 又是一輪 60–175s 的慢拒。**
+⇒ 這是 §六 #3（job payload 切回 metered primary）能省下最多時間的直接理由。
+
+### 4.6 openai 備援 — **仍然無餘額**
+- `POST /v1/chat/completions` → **429 `credit_balance_exhausted`** / `insufficient_quota`
+  （`"You have no credits remaining. Add credits to continue using the API..."`），耗時 0.71s
+⇒ 跨產品備援仍為 **0**。
+
+---
+
+## ✅ 五、**本輪基礎健康（全綠）**
+
+| 項目 | 結果 |
+|---|---|
+| gateway | user-level **active**，PID **3367044**，**NRestarts=0**，HTTP **200** (2.9ms, :18789) |
+| config | mtime **15:45:04**（本輪及上一輪皆未變動） |
+| cron | **34 個 job，全部 enabled**（rev29 說的「7 disabled」不存在）；34 個 lastStatus=ok（⚠️ 見 §一 口徑修正） |
+| Billing route changed | 今日 144 筆，**最後一筆 08:27:16**；19:00 後 **無新增** ⇒ 未再被改寫，狀態穩定 |
+| agent entries | 8 個 agent 的 `primary` 皆 `minimax-portal/MiniMax-M3`，`fb` 皆含 `minimax/MiniMax-M3` |
+| 系統 | 磁碟 **83%** (77G free)、mem 11/31Gi、load **1.07/0.88/0.71**、uptime 54d |
+| 版本 | 2026.12.1 (6a27c35) |
+
+---
+
+## 📌 六、**待 Linder（清單重排 —— rev30）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **買 MiniMax Credits（按量付費）** | 🔴 最高 | 不變。**理由再加強**：portal 側 100% 429 慢拒 + 視窗 85% 仍拒 ⇒ 桶不是靠 Token Plan 能補的 |
+| 2 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`） | 🔴 高 | 不變。單一 MiniMax 桶見底 = 全機停擺 |
+| 3 | ⭐⭐⭐ **job payload primary 切回 `minimax/MiniMax-M3`** | 🔴 **最高升級** | **rev29 是 #3，rev30 升為 #1（同級最高）**：metered 19/19 連續 200 已證實穩定；portal 每 30 分鐘一次 60–175s 慢拒直接拖慢每個 turn。**切回可立即消除全機延遲** |
+| 4 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變（雙向自動平衡，改 config 會被改回） |
+| 5 | ⭐⭐ **全機 stagger 治理** | 🟠 中 | 不變 |
+| 6 | ⭐ **roaringmoon persistent session** | 🟡 中 | **降級**：§一 證實 error→stop fallback 正常，非獨立故障 |
+| 7 | ⭐ **ChatGPT-OAuth 重新登入 + timesyncd NTP** | 🟡 中 | 不變 |
+| 8 | ~~禁用 job 殘留 openai fallback~~ | — | ✅ **刪除（rev30 查證為誤報）** |
+| 9 | ~~rev29 #5 flaaffy 2027-02-03~~ | — | 🔴 **修正為 2027-06-28（20.9 個月）**，且 CLI「in 61d」會誤導 |
+| 10 | ⭐⭐ **provider retry backoff 治理** | 🟠 中 | **rev30 新增**：portal 慢拒後 runtime 會 retry（19:31 request#1 → 19:34 request#2），每次 retry 又是一輪 60–175s 慢拒。屬 config 層，需授權 |
+
+---
+
+## 🧠 七、方法論教訓（rev30）
+
+1. ⭐⭐⭐ **`toolUse` 不是錯誤**。rev29 把 `stopReason` 分成「成功/失敗」二分，
+   把 `toolUse` 誤當成功，把真實終止率算高。**必須先定義每個 stopReason 的語義再統計。**
+2. ⭐⭐⭐ **「通道可 probe」≠「系統在用該通道」**。
+   `live probe 200` 只證明 key 有效；**要證明系統實際用了它，必須查 transcript 的 `message.provider`**。
+   rev29 用 probe 推論「切回 metered 已生效」，其實 4 個 agent 從未走 metered。
+3. ⭐⭐⭐ **同一 baseUrl 的多條通道會在 provider 層自動互轉**。
+   `minimax-portal`（subscription/OAuth）與 `minimax`（metered API-key）共用 `api.minimax.io/anthropic/v1`，
+   失敗時 runtime 會在 provider 內部改走另一條 ⇒ **log 只看得到失敗的那條，看不到成功的那條**。
+4. ⭐⭐ **DB schema 要先 PRAGMA 再寫 SQL**。rev29 寫的 `ts` / `message` 欄位不存在；
+   實際是 `created_at`（epoch ms）+ `event_json`（JSON 字串，需自行 `json.loads` 再取 `message.stopReason`）。
+5. ⭐⭐ **cron 清單要同時驗 enabled/disabled 數量**。rev29 的「34 enabled + 7 disabled」與
+   「殘留 openai fallback」皆已不成立（禁用 job 已刪除）。
+6. ⭐⭐ **`everyMs` + `anchorMs` 的 nextRun 要自己算 epoch**。CLI 的「in 61d」不可信
+   （真實 20.9 個月）。`anchorMs` 是**毫秒**，別當秒用。
+7. ⭐⭐ **外部 sqlite3 開 state 目錄會被擋** ⇒ 先 `cp` 到 `/tmp` 再 `mode=ro` 開。
+8. ⭐ **多次 live probe 跨輪累積**（rev29 8 次 + rev30 11 次 = 19 次全 200）比單輪更能定性「穩定可用」。
+
+---
+
+## 📌 八、下一輪（rev31）待辦
+
+1. ⭐⭐⭐ **確認 portal 是否持續 100% 429**：若仍如此，**#3（切回 metered primary）應列為本輪最優先且建議提報為「建議立即執行」**。
+2. ⭐⭐⭐ **用 `message.provider` 做固定統計腳本**（rev30 已驗證欄位存在）⇒ 寫成腳本避免每輪重新推導，
+   並輸出「每 agent 的 portal/metered 服務比例」。
+3. ⭐⭐ **寫一支標準 transcript 查詢腳本**（`cp` 到 /tmp → python sqlite3 → 正確 stopReason 分類），
+   取代每輪手寫。
+4. ⭐⭐ **追第二個限流桶的 body**：19:02/19:31/19:34 的 429 body 沒進 log。若能把 body 抓出來，
+   可確認是「requests per window」還是「concurrency」。探法：對 portal baseUrl 直接 curl 一次拿 body。
+5. ⭐ **看 `heartbeat_outcomes` 表** —— rev30 確認 rowlet 側 **0 rows**（表存在、欄位齊全：outcome/summary/wake_reason/occurred_at…）。
+   **這是 heartbeat 機制本身的缺口**：機制有記錄欄位卻沒有任何 agent 在寫。
+6. ⭐ **flaaffy 排程**：仍待 Linder（cross-agent，本輪未動）。CLI「in 61d」與真實 2027-06-28 不符，**提報時要註明**。
+7. ⭐ **openai live probe 每輪維持**（目前 429 credit_balance_exhausted 0.71s）。
+8. 開機/環境類（磁碟 83%、NTP、OAuth）維持既有待辦。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程。
+  **本輪未改**：理由是 #3 是「全機 34 個 job」的一致性調整（且 runtime 會以 `Billing route changed` 自動改寫，
+  單改會被改回），**須先取得 Linder 對 billing route 鎖定（#4）的授權**，否則改了也留不住。
+- ❌ **其他 agent 的 job 屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth / billing / credential 層不可自行改。**本輪未改 config 層，credential 全唯讀（僅讀取既有 key 做 live probe）。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

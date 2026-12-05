@@ -1,0 +1,85 @@
+# Heartbeat Checklist — rowlet (rev41, 2026-12-05 00:48 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev41（🔴 推翻 rev40「配額 = 成功 turn 數」的主因判定 + ✅ compaction 永不觸發的根因 + ✅ 90s idle-timeout 結案）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev41）與 `MEMORY.md` 末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 推翻 rev40 §二的主因判定：係數對，歸因錯**
+- 係數複驗通過：0.0428 / 0.0345 / 0.0421 pt/turn（rev40 的 0.0432 在區間內）
+  ⇒ 但係數只描述**消耗速率**，不是**原因**
+- ✅ 直接量 context 體積（窗 23:45→00:44，419 turn）：
+  **Σ promptTokens = 21,052,776；cacheRead mean = 48,448；419/419 個 turn 的 cacheRead > 0**
+  ⇒ **97.2–97.3% 的輸入是 cacheRead**（rowlet 97.2%、roaringmoon 97.3%）
+- 🔴 **正確因果鏈**：`session 不結束 + compaction 不觸發` → `context 單調膨脹` → `每 turn 重讀量上升` → `配額耗盡`
+- ⇒ 🔴 **「降低成功 turn 數」無效**（重讀量由 context 大小決定，不由 turn 數決定）；
+  **唯一有效的軟體手段 = 讓 compaction 提早觸發 或 讓 session 定期結束**
+- ⇒ ✅ 「抑制 retry 省不到配額」仍成立
+
+**② ✅ 找到 compaction 永不觸發的确切根因（可精確計算）**
+- 原始碼 `compaction-threshold.ts`：`threshold = min(contextWindow − reserveTokens, floor(contextWindow × 0.85))`
+- MiniMax-M3 `contextWindow = 524,288`（`packages/ai` 內建）、`reserveTokens = 16,384`
+  ⇒ **觸發門檻 = 445,645 tokens**
+- 實測最大 context = **200,952** = **門檻的 45%** ⇒ **永遠不會觸發**
+- 實測：8 agent、420 turn、59 分鐘，compaction 只觸發 **1 次**
+- config 佐證：`agents.defaults.compaction = {"mode":"safeguard"}`
+- ⭐ **可用開關**：`extraParams.anthropicCompactThreshold`（下限 50,000；MiniMax 走 `anthropic-messages` 支援）
+  ⇒ 降到 ~100,000 就能讓 compaction 真正生效（⚠️ 需先有額度，否則 compaction 會撞配額牆）
+
+**③ ✅ rev41 待辦 #4 / #5 / #7 全部結案**
+- #4「All models failed (3)/(4)」→ ✅ **與 Token Plan limit 同一根因**（全鏈 429/2056）
+  🆕 另發現同前綴的**不同根因**：DNS `EAI_AGAIN`（12-04 00:33，**當時 config 未修，現已修**）、
+  `Auto-compaction failed before the next model request` × 3（🔴 新的失敗型態）
+- #5 → ✅ **4 個 agent 撞滿 1200s**：charizard 4、greninja 2、rowlet 1、roaringmoon 1
+- #7 90s idle-timeout → ✅ **90s 不是 OpenClaw 常量**（120/300/60 都不是）；36 筆全在 12-04、
+  provider 分布 `minimax` 30 / `minimax-portal` 6；**但只佔 36/550 = 6.5% ⇒ 不是主因**
+  ⇒ 🔴 **主因是 120s 層（420 筆 = 76%，`DEFAULT_LLM_IDLE_TIMEOUT_MS`）**
+  ⇒ ⭐ 120s 層集中在 12-03 與 09-22～10-04（context 已達數十萬 token 的時期）
+  ⇒ **context 膨脹同時製造配額耗盡與 idle timeout —— 兩個問題同一根因**
+
+## ✅ 本輪基礎健康（00:42–00:48）
+| 項目 | 結果 |
+|---|---|
+| gateway | active，PID **3367044**（第 **10** 輪同 PID），NRestarts=0，HTTP 200 (:18789) |
+| config | mtime **19:50:17**（未改）|
+| cron | **41 = 34 enabled + 7 disabled**；12-04 自然日 **634** runs：ok=507 / error=75 / skipped=50 / interrupted=2；12-05 00h：27 runs（ok 24 / error 1 / running 2）|
+| 全機 turn（12-04 全日）| ok **8,537** / err **442** = **4.9%**（07h 44.6%、22h 25.9% 為配額牆窗）|
+| **interval 配額** | **62%**（窗 **23:00→04:00**，04:00 重置）、weekly 100%、video 100% |
+| 配額讀數（3 probe）| 00:42:27 → 65%；00:44:06 → 65%；00:45:51 → **62%** |
+| rowlet 記憶索引 | ✅ **632/632** 全量 sha256 相符（欄位 `hash`）|
+| skills | Total 122 / Eligible 83 / Missing **0** ✅ |
+| doctor | 5 agent MEMORY provenance untrusted（charizard 記錄 12-04 13:23 較新）；picturecat discord binding 未覆蓋；a2a-gateway 未編譯套件；agent-db checkpoint-incomplete: celesteela/rowlet |
+| 系統 | 磁碟 **87%**（62G free）、load 1.04、uptime 54d、v2026.12.1（update available v2026.12.2）|
+
+## 🆕 新發現
+- **heartbeat-greninja 已恢復**（consecutiveErrors 清零，rev40 記的 ce=5 已解）
+- 🔴 **PTCGP Meta Analysis（celesteela）**：enabled=0 但 consecutiveErrors=**7**、
+  lastDurationMs=**3,602,313**（60 分鐘，遠超一般 job 的 1200–2700s）
+
+## 📌 待 Linder（重排後，詳見 scratch rev41 §六）
+1. 🔴 買 MiniMax Credits / 升 Token Plan（**理由再改寫**：消耗 = 97% cacheRead + compaction 永不觸發）
+2. 🔴 **降低 compaction 觸發門檻**（`anthropicCompactThreshold` ~100,000 / `compaction.mode` / `session.reset.idleMinutes`）—— 🆕 最高價值軟體手段
+3. 🔴 恢復 openai 備援（鏈上 3 候選同帳戶同配額池 ⇒ 等於沒有備援；12-04 仍有 22 個 openai turn）
+4. 🔴 治理 roaringmoon persistent session（平均 **124,137** tokens/turn、最大 200,952）
+5. 🟠 縮短 `models.providers.*.timeoutSeconds`（**價值下修**：真問題是 idle timeout 120s 層，非 provider timeout）
+6. 🟠 抑制 429 時的 fallback 重試（救援成功率僅 10.5%）
+7. 🟠 **讓 session 定期結束**（`session.reset.idleMinutes` 43200 → 較短；與 #2 互補）
+8. 🟠 **PTCGP Meta Analysis timeout 60 分鐘** 🆕
+9. 🟠 billing route / picturecat 幽靈帳號 / 5 agent MEMORY provenance / job account ref
+10. 🟡 90s idle-timeout 層根因（**降級**：僅 6.5%）、升級 v2026.12.2、ChatGPT-OAuth、timesyncd NTP、heartbeat_outcomes
+11. 🟢 heartbeat-greninja 排程相位調開（**降級**：greninja 已恢復）
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：scratch + checklist + `MEMORY.md` + `memory/2026-12-05.md`
+  （備份 `MEMORY.md.bak-20261205-0046`、`.scratch/*.rev40.bak`）
+- ✅ 本輪未動 job / config / 其他 agent 檔案；credential 唯讀（3 次 `token_plan/remains` probe）
+- ❌ config 層（compaction / anthropicCompactThreshold / session.reset / timeoutSeconds / fallback / retry /
+  billing / credential / channel / cron 排程）需 Linder 授權
+- ❌ 需停 gateway 的操作（models auth、plugins registry refresh、版本升級）不在無人值守時段執行

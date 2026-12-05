@@ -1,0 +1,56 @@
+# Heartbeat Checklist — rowlet (rev47, 2026-12-05 03:52 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev47（🔴🔴🔴 推翻 rev46 的「slow-reject 是頭號成本」與「只有 2 個爆發窗」——今日真正失敗面是 `overloaded_error` 零救援，配額根本沒被觸及）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev47）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 今日（12-05 重置後新視窗）cron 錯誤率只有 0.7%，且與 429 無關**
+- 136 筆：ok 134 / error 1 / running 1；逐小時 00h 2.6% → 03h 0.0%
+- 唯一錯誤 = `00:24:43 gengar ⚠️ Apply Patch failed` ⇒ **不是配額問題**
+- per-agent：gengar 1/17 = 5.9%，其餘 7 個 agent **全部 0.0%**
+
+**② 🔴 今日 11 次 429 全是 `overloaded_error`（provider 過載），不是 `rate_limit_error`（配額耗盡）**
+- 12-05 全部小時：`rate_limit_error` = **0 筆**、`overloaded_error` = 11 筆 ⇒ **配額自 23:00 重置後完全沒被觸及**
+- 這 11 筆：latency median **39ms** / max 50ms、**fallback 決策數 = 0**、`isError=true`（11/11）
+- ⇒ **今日真正的失敗面是「第一次就被 provider 拒絕、且完全沒去嘗試 fallback」**（rev46 完全沒看 `providerErrorType`）
+
+**③ 🔴 rev46 把兩個不同現象混為一談，且漏掉第三個爆發窗**
+- `:17:29`/`:48:29`（今日 7 條鏈，**100% 救回**）= provider 逾時 → fallback 成功（無害）
+- `:02`/`:32`（今日 11 次，**0% 救回**）= provider 過載 39ms terminal（真失敗）
+- 🔴 12-04 真正三個爆發窗：**00h 70.0%**（rev46 漏掉）、07h 84.6%、22h 57.7%
+
+## 🔴 12-04 錯誤型態拆解（97 筆）
+```
+rate_limit_error  254 筆  latency median 17ms  全部 terminal isError=true  ← 真配額耗盡
+overloaded_error   53 筆  latency median 39ms  全部 terminal isError=true  ← provider 過載
+無 status(逾時)   176 筆  median 39ms / max 302,991ms  ✅ 被 fallback 救回  ← rev46 誤稱「slow-reject」
+502/503             7 筆
+cron job 逾時      20 筆  （1200s 上限，與 429 無關的獨立問題）
+```
+
+## 📌 rev47 待辦
+1. ⭐⭐⭐ **量測「無 status」類（逾時→fallback 成功）的耗時總和與分佈** — 這是決定 `timeoutSeconds` 的唯一依據（取代 rev46 #1 的 1.5–2 小時估算）
+2. ⭐⭐⭐ **驗證「崩落點 ≈ 小時邊界」** — 12-04 的 rate_limit_error 密集在 00h/04h/07h/08h/22h；整點前後密集取配額 % 確認是 per-hour 配額還是多視窗並行
+3. ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** — 理由改寫：真正的失敗面是 `rate_limit_error` 三窗（00h/07h/22h）
+4. ⭐⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — 需 Linder 提供第二組憑證
+5. ⭐⭐⭐ **處理 `overloaded_error` 零救援** — 今日 11 次 429 零 fallback 嘗試 = 今日全部 cron 失敗面（需 retry 策略授權）
+6. ⭐⭐ **恢復 openai 備援**（`billing` 22 + `auth` 6；不在預設 fallback 鏈裡）
+7. ⭐⭐ **cron job 執行逾時**（12-04 20 筆，1200s 上限）— 獨立問題
+8. ⭐⭐ fallback 鏈不一致 / compaction.mode / contextTokens / 挪走 portal/M3（降級）/ charizard（降級）
+9. ⭐ 磁碟 87%、NTP、OAuth、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+
+## ✅ 本輪健康
+- gateway PID **3367044**（連續第 **16** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 41 = 34 enabled + 7 disabled；今日 136 筆 error **1**（0.7%）
+- 配額 interval **15%**（視窗 23:00→04:00）、weekly 100%、video 100%
+- 磁碟 87%（62G free，連續第 14 輪持平）；mem available 17G；load 1.02/0.84/0.68；uptime 54d
+- probe 紀律 ✅ 本輪 1 次（03:42）

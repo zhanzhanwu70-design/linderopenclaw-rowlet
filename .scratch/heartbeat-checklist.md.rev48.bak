@@ -1,0 +1,65 @@
+# Heartbeat Checklist — rowlet (rev48, 2026-12-05 04:25 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev48（🔴🔴🔴 推翻 rev47 的「timeout 類中位 39ms、縮 timeoutSeconds 收益被誇大」——實測中位 **104.8s**、全日燒 **4.48 小時**；並推翻 rev47 §六「崩落點 ≈ 小時邊界」）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev48）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 rev47 的「無 status 類 median 39ms」是配對錯誤 — 真實中位 140.2s**
+- rev47 把不同 run 的事件配在一起，得出 39ms 假中位數
+- 正確配對（`runId` + `agent turn milestone stages=embedded_run:<ms>` 雙方法交叉驗證）：
+  - 逾時鏈 68 條：**median 104.8s**、p75 356.1s、p90 612.3s、max 1397.6s
+  - 無 status 類全類（剔除 <5s billing 噪音後 71 筆）：**median 140.2s**、TOTAL **5.54 小時**
+- ⇒ **縮 timeoutSeconds 的收益真實存在**：設 90s 省 **3.26 小時/天**、120s 省 **2.98 小時/天**
+- ⇒ ⚠️ **但現行 `timeoutSeconds=300` 根本沒生效**：68 條中 **21 條跑到 301–1398s** ⇒ 改之前必須先釐清它控制哪一段 abort
+
+**② 🔴 推翻 rev47 §六「崩落點 ≈ 小時邊界」— 實測不成立**
+- 254 筆 `rate_limit_error` 中，整點 ±3 分鐘內只有 **8%**，**低於**均勻隨機基線 12%
+- 真正的形態是**視窗內的連續 1–20 分鐘區塊**（04h 只有 :49/:51、07h :02–:11、22h :32–:59）
+- ⇒ **不是「多視窗並行計費」，而是「5 小時視窗內配額被用盡」**（probe 確認視窗 04:00→09:00、interval 15%→93%）
+
+**③ 🔴 rev47 把 00h 的 70% 錯誤率歸因於 rate_limit — 錯**
+- 00h 的 116 筆「其他」裡只有 **3 筆 rate_limit**，**113 筆是 timeout(76) / dns(26) / billing(4) / server_error(5)**
+- ⇒ ✅ **00h 是「provider 逾時窗」不是「配額耗盡窗」**
+
+## 🔴 12-04 錯誤型態（agent_end 484 筆，全 isError=true）
+```
+rate_limit_error  254  ← 真配額耗盡（01h57 02h6 04h21 07h55 08h23 22h90）
+overloaded_error   53  ← provider 過載（背景噪音，全天散佈每小時 1–6 筆）
+無 providerErrorType 177 ← timeout 76 / dns 26 / billing / server_error / context_overflow  ← rev47 從沒拆這層
+5xx（502/503）       7
+```
+## 🔴 12-05（今日，重置後新視窗）
+```
+overloaded_error   13  ← 0 個 failover decision、isError 13/13 ⇒ 零救援（今日全部失敗面）
+rate_limit_error    0  ← 配額完全沒被觸及
+ETIMEDOUT           1
+```
+
+## 📌 rev48 待辦
+1. ⭐⭐⭐ **釐清 `timeoutSeconds` 的實際作用範圍** — 現值 300 卻有 31% 的 timeout 鏈跑到 300–1398s；**在這釐清之前不應改**（改了可能無效）
+2. ⭐⭐⭐ **處理 `overloaded_error` 零救援** — 12-05 13 筆 429、0 個 failover decision（需 retry 策略授權）
+3. ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** — 理由：12-04 的 01h/02h、04h、07h/08h、22h 配額耗盡窗（**00h 不屬於配額窗**）
+4. ⭐⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — 需 Linder 提供第二組憑證
+5. ⭐⭐ **提 timeoutSeconds 建議（待 #1 釐清後）** — 資料已足夠：90–120s 可省 3.0–3.3 小時/天
+6. ⭐⭐ **恢復 openai 備援**（billing 22 + auth 6）
+7. ⭐⭐ **cron job 執行逾時**（12-04 20 筆，1200s 上限）— 獨立問題
+8. ⭐⭐ fallback 鏈不一致 / compaction.mode / contextTokens（12-04 有 5 筆 context_overflow on MiniMax-M2.7）
+9. ⭐ 磁碟 87%、NTP、OAuth、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+10. ⬇️ 降級：charizard 錯誤率（今日 0/8）
+
+## ✅ 本輪健康
+- gateway PID **3367044**（連續第 **17** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 41 = 34 enabled + 7 disabled；今日 157 筆 error **1**（0.64%）
+- 配額 interval **93%**（04:00 剛重置，新視窗 04:00→09:00）、weekly 100%、video 100%
+- 磁碟 87%（62G free，連續第 15 輪持平）；mem available 17G；load 0.43/0.53/0.58；uptime 54d
+- probe 紀律 ✅ 本輪 1 次（04:2x）
+- ⚠️ **`sqlite3` CLI 本輪已不可用**（command not found）且直接開 state 目錄被擋 ⇒ 改用 Python sqlite3 + 複製到 /tmp

@@ -1,0 +1,69 @@
+# Heartbeat Checklist — rowlet (rev44, 2026-12-05 02:25 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev44（🔴🔴🔴 推翻 rev42+rev43 的 contextWindow 判定：真實有效 ctx = M3 200,000 / M2.7 128,000）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev44）與 `MEMORY.md` 末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴🔴🔴 session store 的 `contextTokens` 不是執行時預算（rev43 的核心歸因錯了）**
+- 預算來源鏈：config `contextTokens` → discovered catalog → `servingContextLimit`（會 cap）→ `contextTokenBudget`
+- `resolveTrustedSessionContextTokens` 只信 `contextTokensSource === 'runtime'`；我們是 `resolved-v1`
+- ⇒ rev43「內建 1e6 生效中、config 未覆蓋」**不成立**
+- ⇒ 🔴 **「同 model 不同 provider 差 5 倍」也不成立**——差異來自 **model**，不是 provider
+
+**② ✅ 真實有效 ctx（runtime log 實測反推，每筆自洽）**
+- **MiniMax-M3 = 200,000**（兩 provider 皆同）
+- **MiniMax-M2.7 = 128,000**（兩 provider 皆同）
+- 反解式：`ctx = promptBudgetBeforeReserve + effectiveReserveTokens`
+- ⚠️ `openclaw models list` 顯示 M3=1000k ⇒ **那是 discovered 值，不是執行值**，會誤導
+- ⚠️ `DEFAULT_MINIMAX_CONTEXT_WINDOW = 204800` 也不是執行值
+
+**③ ✅ rev44 待辦 #1 完成：config `contextTokens` 確實可覆寫（靜態證明，不需授權）**
+- `effectiveConfiguredTokens = min(config.contextTokens, config.contextWindow)` → **有值就直接 return，不看 catalog**
+- 🔴 但方向是反向的：**寫大 = 門檻 850k = 保證 overflow**；寫小 = 摘要更常跑 = 配額更貴
+- 🔴 現況：config **完全沒有** contextTokens ⇒ 用 discovered 值
+
+## ✅ 真正的失敗機制（rev42/rev43 都沒抓到）
+- 真實成功率 = 52/172 = **30.2%**（不是 5.6% 也不是 50%）
+- 🔴 `guard_blocked` **不是保護性成功**：摘要請求失敗 → safeguard 取消壓縮 → **context 完全沒降** → 下次請求繼續 overflow → 惡性循環
+- 🔴 根因是**配額**（Token Plan 2056），且 **compaction 摘要與主請求共用同一配額池**
+- ⇒ 「降低門檻更省」量化表**依然不成立**；正解 = 摘要獨立配額 或 減少 context 增長
+
+## ✅ rev44 待辦 #5 完成：實測摘要成本（12-05 00:32 唯一完整成功）
+- 摘要前 **199,424** → 摘要後 **45,357**（≈ 頂到 200k 的 99.7%）
+- ⚠️ 該次有資料損失：`loss=summary-tail,suffix-head`
+
+## ✅ rev44 待辦 #6 完成：逐 session 配額預警指標（可 grep journal，零設定變更）
+```
+budget = ctx_model − min(reserve, 25%·ctx_model)     ctx_model: M3=200,000 / M2.7=128,000
+警戒：該 session est/context_p95 > budget − 20,000
+log 欄位：[context-overflow-midturn-precheck] estimatedPromptTokens / promptBudgetBeforeReserve / effectiveReserveTokens
+```
+
+## 🆕 新發現：roaringmoon 的 automations 參數長度迴圈（65 次）
+- `summary: must not have more than 2000 characters` × 65，全天 14–23 點；最後 01:03（目前未再發生）
+- 全部在 `agent:roaringmoon:main` ⇒ **該 agent 的工作流程 bug，非系統故障**
+- 修法：roaringmoon 端把 summary 截到 ≤2000 字
+
+## ✅ 本輪健康
+- gateway PID 3367044（第 13 輪同 PID）`NRestarts=0`、active；config mtime 仍 12-04 19:50（未動）
+- 磁碟 87%（62G free 持平）；load 0.90/0.66/0.56；uptime 54d
+- 12-05 自 rev43 起無新的 compaction 失敗；429 僅 1 筆（slow-reject 156s）
+- fallback 鏈正常：portal/M3 429 → minimax/M3 成功 → 再退 minimax/M2.7
+- 記憶索引未動；唯讀複製 6 個 agent sqlite 到 /tmp 後已清理；未動 job / config / 其他 agent
+
+## 📌 rev45 待辦
+1. ⭐⭐⭐ 決定是否要把 `contextTokens` 寫進 config（**需 Linder 授權**；方向必須是**不**放大到 1e6）
+2. ⭐⭐⭐ 追 429 slow-reject 是否與 compaction 摘要共用配額池（找 provider 端 quota 分流證據）
+3. ⭐⭐ `compaction.mode: default` vs `safeguard`（rev42 待辦 E）
+4. ⭐⭐ `guard_blocked` 是否可 config 放寬（rev42 待辦 D）
+5. ⭐⭐ 減少 context 增長（tool-result 截斷 / cache TTL）的可行性
+6. ⭐ 環境類既有待辦（磁碟 87%、NTP、OAuth、systemd、v2026.12.2、doctor a2a-gateway、agent-db checkpoint-incomplete）
+7. ⭐ 轉告 roaringmoon：automations summary 需 ≤2000 字

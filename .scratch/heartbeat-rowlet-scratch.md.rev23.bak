@@ -1,0 +1,235 @@
+# Heartbeat Checklist — rowlet (rev23, 2026-12-04 17:20 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev23：🔴 **推翻 rev19–22 的整個錯誤分類法**（漏掉了最大的一群：176 筆）；✅ **定案：族群C = 「gap[3,5) × conc≥2」的交互作用**；✅ **rev22 的 3 項待修中 2 項其實早已修好**
+
+本輪 **無 config 改動、credential 全唯讀、cross-agent job 未動**；唯一動作＝**修正分類法 + 找出正確判別式 + 清理陳舊待修項**。
+
+---
+
+## 🔴🔴 一、**rev19–22 最大的錯誤：只看 `providerErrorType`，漏掉 176 筆錯誤（今日錯誤總數的 47%）**
+
+rev19–22 全部把「錯誤」定義成 `event == embedded_run_agent_end AND isError AND providerErrorType != null`。
+今日實際錯誤 **375 筆**，但 `providerErrorType` 有 **176 筆是 `None`**（`providerRuntimeFailureKind` 才是真正的分類欄位）：
+
+| providerErrorType | providerRuntimeFailureKind | 筆數 |
+|---|---|---|
+| rate_limit_error | rate_limit | **164** |
+| **None** | **timeout** | **105** ⭐ |
+| overloaded_error | rate_limit | **35** |
+| **None** | **dns** | **35** ⭐ |
+| **None** | unclassified | **29** ⭐ |
+| **None** | upstream_html | **7** ⭐ |
+| **合計** | | **375** |
+
+`failoverReason` 分佈：timeout 140 / billing 19 / context_overflow 10 / server_error 7。
+
+### 🔴 具體後果：rev19–22 宣稱的「timeout 族群仍為 0（最後 08:26:00）」是**錯的**
+實際 timeout 族群 = **105 筆**，最後一筆 **01:18:32**。
+（rev22 甚至把日誌裡 16:04/16:06/16:38 三筆含 "timeout" 字串者判成「非錯誤事件」——**方向反了**，
+真正的 timeout 族群在 00:01–01:18 就已經爆完，而 `providerErrorType=None` 的那批被整個漏掉了。）
+
+### ✅ 修正後的完整族群表（今日 375 筆）
+| 族群 | 判別欄位 | 筆數 | 時間範圍 | 性質 |
+|---|---|---|---|---|
+| **A** | rate_limit_error + fp `0a5f987247c6` | 109 | 01,02,03,04,07,08 | **上游配額 2056**（Token Plan） |
+| **B** | rate_limit_error + fp `53406339ae74` | 55 | 07 | 同上，不同指紋 |
+| **C** | overloaded_error + fp `dcd0a94215c9` | **35** | 00–17（13 小時） | **上游併發保護**（非配額） |
+| **D** ⭐新 | kind=timeout | **105** | **00:01–01:18** | **本地／網路層**（DNS/連線超時） |
+| **E** ⭐新 | kind=dns | **35** | **00–01** | **DNS 解析失敗** |
+| **F** ⭐新 | kind=unclassified + upstream_html | 36 | 00–08 | 未分類／上游回 HTML |
+
+**族群 D+E = 140 筆，全部集中在 00:01–01:18，之後完全消失** ⇒
+這是**開機後初期的一次性網路/DNS 風暴**（00:00 開機、IPv6-first DNS 解析延遲），**與 C 無關**。
+⇒ 且它**已被 rev22 之前的 `10-dns-ipv4first.conf` drop-in 修掉**（今日 03:09 前後的時間軸吻合）。
+
+---
+
+## ✅✅ 二、**定案：族群C 的判別式是「兩個變數的交互作用」，不是單一變數**
+
+本輪新增 C 事件 **#34 (17:01:58)**、**#35 (17:03:57)**，提供了關鍵反例。
+
+### 🔴 反例 #1：17:03:57 的 conc = **1**（只有 Celesteela Keep-Alive 在飛）
+⇒ **直接推翻 rev22 的「conc≥2 為必要條件」**（rev22 自己也說 conc≥2 是「高危」不是「必要」，
+但它的推論「限制併發即可」必須重驗）。
+
+### 🔴 反例 #2：conc≥5 時 0 筆 C 這條「規律」在更多資料下不穩
+conc 分佈（P(C)）：0→0.00%(532m) / 1→3.39%(295m) / 2→13.33%(120m) / 3→11.90%(42m) /
+4→21.05%(19m) / 5→0.00%(17m) / 6→0.00%(6m) / 7→0.00%(4m)
+⇒ conc≥5 的樣本只有 27 分鐘，**不足以支撐「非單調」的結論**，rev22 對此過度解讀。
+
+### ✅✅ 真正的第二個變數：**gap ＝「距上一次 job 完成(min)經過了多久」**
+
+| gap（距上次 job 完成） | 分鐘數 | C 事件 | **P(C)** |
+|---|---|---|---|
+| [0,1) | 366 | 8 | 2.19% |
+| [1,2) | 269 | 1 | 0.37% |
+| [2,3) | 167 | 5 | 2.99% |
+| **[3,4)** | **110** | **11** | **10.00%** ⭐ |
+| **[4,5)** | **65** | **10** | **15.38%** ⭐ |
+| [5,6) | 30 | **0** | **0.00%** ⭐ |
+| [6,8) | 25 | **0** | **0.00%** |
+| [8,15) | 5 | **0** | **0.00%** |
+
+**gap[3,5) → P(C)=12.00% (21/175m)，區間外 1.63% ⇒ LIFT 7.38×，z=6.92（p<0.00001）**
+**leave-one-out 穩定性：min LIFT 7.04 / median 7.04 ⇒ STABLE（非過擬合）**
+
+⭐ **gap≥5 分鐘 → 100 分鐘裡 0 筆 C** ⇒ 「上游閒置 5 分鐘後恢復」的模式極明顯。
+
+### ✅✅ 兩者**交互（超可加）**，這才是定案
+| | conc=0 | conc=1 | conc=2 | conc=3 | conc≥4 |
+|---|---|---|---|---|---|
+| **gap[0,3)** | 0.0% | 2.1% | 7.3% | 11.1% | 7.1% |
+| **gap[3,5)** | 0.0% | 7.9% | **31.0%** | **50.0%** | **50.0%** |
+
+2×2 表：
+| | conc≥2 | conc<2 |
+|---|---|---|
+| **gap[3,5)** | **16/43 = 37.2%** | 5/132 = 3.8% |
+| **gap<3 或 ≥5** | 9/166 = 5.4% | 5/695 = **0.7%** |
+
+- **INTERACTION RATIO = 1.91×（>1，超可加）** ✅
+- OR(gap[3,5) | conc≥2) = **10.40**；OR(gap[3,5) | conc<2) = 5.43
+- **綜合預測式 LIFT 18.25×**（LOO min 18.25 / median 20.55）
+- 基準率 3.4%（35/1039 分鐘）⇒ **gap[3,5) ∧ conc≥2 ⇒ P(C)=37.2%**
+
+### ✅ 定案機制（取代 rev21 的單一根因說、rev22 的單純併發說）
+> 上游 MiniMax 對**併發流的容量反應**需要兩個條件同時成立才會回 `overloaded_error`：
+> ① **剛恢復**：上游閒置 3–5 分鐘（gap<1 或 gap≥5 時 P(C)≈0），
+> ② **同時有 ≥2 條長流打進來**。
+> 單獨任一條件都不足以觸發（gap[3,5)&conc=1 → 7.9%；gap<3&conc≥2 → 5.4%）。
+> **不是配額問題（族群A/B 才是），不是單一 job 問題，是「恢復瞬間被打」的上游容量競態。**
+
+⚠️ **這推翻 rev22 的處置建議**：rev22 建議「限制全機同時長流 ≤2」——若照做，會把 P(C) 從 31% 壓到 7.9%，
+**有效但代價大**（吞吐下降）。**更好的處置是錯開 gap**：讓 job 不要在「上游剛恢復的那 3–5 分鐘」進場。
+
+### ✅ 進階驗證：gap 用「開始」或「任何活動」算都不成立
+- gap_start（距上次**開始**）：[0,1) 4.49% / [1,2) 3.97% / [3,4) **0.00%**（93m） ⇒ 失效
+- gap_any（距上次任何活動）：[3,4) **0.00%**（72m） ⇒ 失效
+⇒ **必須是「距上一次 job『完成』」**，這排除了「只是錯開啟動」的簡單解釋。
+
+### ✅ 進階驗證：其他候選指標全被否證
+| 候選 | 結果 | 判定 |
+|---|---|---|
+| starts_in_10min ≥5 | LIFT 1.28× | ❌ 否定 |
+| starts_in_60s ≥1 | LIFT 1.67×（rev22 已測） | ❌ 否定 |
+| 10 分鐘內「完成」數 ≥1 | P 1.42% vs 0 完成時 6.47% | ❌ **方向相反** |
+| conc 單獨 | LIFT 9.45× 但被 gap 分解 | ⚠️ 只是其中一半 |
+
+---
+
+## ✅✅ 三、**C 的歸因：不是單一 job，35 筆分散在 10 個 job**
+
+用 receipt 時間區間做包含式歸因（`request_run_id` 對不上，改用時間重疊）：
+
+| 筆數 | job | agent |
+|---|---|---|
+| 12 | heartbeat-mrmime | mrmime |
+| 6 | heartbeat-roaringmoon | roaringmoon |
+| 5 | (無法歸因) | ? |
+| 3 | 每日 LLM Wiki 巡讀與擴寫 | rowlet |
+| 3 | Celesteela Keep-Alive | celesteela |
+| 2 | 晨間情報 pipeline | roaringmoon |
+| 1 | heartbeat-gengar / heartbeat-charizard / English coach / Jormungand A2A | gengar/charizard/mrmime |
+
+⇒ **C 是系統性現象，任何打 MiniMax 的 job 都可能是受害者**；rowlet 自己的 `每日 LLM Wiki` 也有 3 筆。
+⇒ **跨 job 層面沒有單一根因可修** ⇒ 只能靠排程錯開 + 上游容量的時間點選擇。
+
+### ✅ C 事件的時間結構
+- 全部 35 筆落在 **:01-:03 / :31-:33**（**35/35 = 100%**）⇒ rev21/rev22 的窗口現象**依然成立**
+- 分鐘分佈：1→4, 2→8, 3→8, 31→2, 32→8, 33→5
+- 模型：**35/35 = MiniMax-M3** ✅ 不變
+- 指紋：**35/35 = `dcd0a94215c9`** ✅ 不變
+
+---
+
+## ✅ 四、**rev22 的 3 項待修，其中 2 項其實早已修好（陳舊待修項清理）**
+
+| rev22 待修項 | rev22 說法 | **實際狀態（17:20 實測）** |
+|---|---|---|
+| root 設 `TimeoutStopSec=330` | 「仍未設 🔴」 | ✅ **早已設好**：drop-in `~/.config/systemd/user/openclaw-gateway.service.d/20-drain-timeout.conf`（今日 03:09 建立，內容就是 `TimeoutStopSec=330`）。實測 `TimeoutStopUSec=5min 30s`=330s ✅ **可從待修清單移除** |
+| `user@1000` TimeoutStart·Abort = 5s | 「需 root」 | ⚠️ **rev22 讀錯了**：實測 `TimeoutStartUSec=30s` / `TimeoutStopUSec=330s` / `TimeoutAbortUSec=330s`。**沒有 5s**。rev21/rev22 讀的是 `TimeoutAbortStartUSec`（該屬性不存在 → 顯示預設值），**屬誤讀** |
+| `minimax/MiniMax-M2.7-highspeed` 未註冊 | 「需 Linder」 | ✅ **已註冊**：`openclaw.json` → `models.providers.minimax.models = [MiniMax-M2.7, MiniMax-M3, MiniMax-M2.7-highspeed]`，`minimax-portal` 同。model_not_found 最後一筆 **07:52:04** ⇒ **9h20m 零** ✅ **可從待修清單移除** |
+
+⇒ **待 Linder 清單實際上只剩 4 項**（見下）。
+
+### ✅ 其他複驗
+| 項目 | 結果 |
+|---|---|
+| **rev22 排程改動驗收** | ✅ 全部生效：rowlet 5 個 LLM job（Keep-Alive/論文 24 6/LLM Wiki 30 5/Agent×軟體 16 6/heartbeat 14,44/ut-noon 40 6）**stag=0m、C 窗口曝露=[]**。`Rowlet 轉錄監控` stag=5m 曝露 [1,2,3,31,32,33] 但 kind=command（無 LLM 呼叫）⇒ 無害 |
+| **16:47 rev22 改動後新錯誤** | **僅 2 筆**，且都是 overloaded_error（C#34/#35）⇒ 改動**無回歸** |
+| **族群D/E（timeout+dns）** | 140 筆，**最後 01:18:32** ⇒ **16 小時零** ✅（DNS drop-in 已生效） |
+| **族群A/B（2056）** | 164 筆，最後 **08:11:59** ⇒ **9h08m 零** ✅ |
+| **模型分佈** | 錯誤事件涉及 MiniMax-M3 206 / M2.7 78 / gpt-5.4-mini 27 |
+| **gateway** | user-level **active**，PID **3367044**，NRestarts **0** ✅ |
+| **系統** | 磁碟 83%、load 0.64、mem 正常 ✅ |
+| **cron job 總數** | 34 個（`openclaw cron list --json`；rev22 寫 41，數字不一致，**待釐清**） |
+
+---
+
+## 📌 五、**待 Linder（重排後，實際只剩 4 項）**
+
+| # | 項目 | 嚴重度 | 說明 |
+|---|---|---|---|
+| 1 | ⭐⭐**上游容量競態的緩解**：讓各 agent 的長流 job **避開「上游閒置 3–5 分鐘後的恢復瞬間** | 🔴 最高 | 這是本輪定案的直接處置。**不是**限制併發（那會傷吞吐），而是**錯開進場時機**。具體：全機 job 的 stagger 應落在「上游剛有流量」的相位，而非「上游靜默 3–5 分鐘後」 |
+| 2 | ⭐⭐**全機 stagger 治理**：`:00`/`:30` 家族 ±5min stagger 收斂 | 🔴 高 | 13 個曝險 job 清單見 rev22。**與 #1 同源**——stagger 是造成「集體湧入」的機制 |
+| 3 | **充值 MiniMax Token Plan + 恢復 openai** | 🔴 高 | 跨產品備援仍＝0（openai chat 429 credit_balance_exhausted、/v1/models 401） |
+| 4 | **root / 其他** | 🟡 中 | ChatGPT-OAuth 重新登入；timesyncd NTP 不穩 |
+| ~~5~~ | ~~TimeoutStopSec=330~~ | — | ✅ **已修**（drop-in 已存在） |
+| ~~6~~ | ~~M2.7-highspeed 註冊~~ | — | ✅ **已修**（已在 providers[].models[]） |
+| ~~7~~ | ~~bcf270b8 排程 1,31→7,37~~ | — | ⬇️ **降級**：C 非 mrmime 專屬（35 筆分散在 10 個 job），單改它只覆蓋 12/35；且 mrmime 的 stagger 治理（#2）已含此效果 |
+| ~~8~~ | ~~bcf270b8 timeout 縮短~~ | — | ⬇️ **降級**：同上，且縮短 timeout 只降 conc 不改 gap |
+
+---
+
+## 🧠 六、方法論教訓（rev23 新增）
+
+1. ⭐⭐⭐ **錯誤分類必須用「最全的欄位」，不是最顯眼的欄位**：本輪最大的發現來自
+   `providerErrorType=None` 這 176 筆——**它們不是「沒有分類」，而是分類寫在 `providerRuntimeFailureKind` 裡**。
+   rev19–22 用 `providerErrorType != null` 當過濾條件，等於**系統性丟棄了 47% 的錯誤**，
+   並因此得出「timeout 族群＝0」這種明確的錯誤結論。
+   ⇒ **每輪都要先問：我的過濾條件會不會把某一類錯誤整個漏掉？**
+2. ⭐⭐ **「必要條件」要留反例清單**：rev22 又一次把「高危區」講成「機制」，
+   而 17:03:57 的 conc=1 反例當天就出現。**上一輪的推論必須在下一輪用新資料重驗。**
+3. ⭐⭐ **單一變數的富集不足；要找「交互作用」**：conc 單獨 LIFT 9.45×、gap 單獨 7.38×，
+   兩者**交互後 37.2% vs 0.7%（LIFT 18.25×）**。單看任一個都會低估。
+   ⇒ **下一步應做「候選指標配對」的 2×2 表與 interaction ratio，而不是排單一指標。**
+4. ⭐⭐ **「連續量效應非單調」的結論需要足夠樣本**：rev22 用 27 個高併發分鐘推導出「conc≥5 反而安全」，
+   樣本遠不足以支撐非單調性結論。**n 太小時不要下形狀結論。**
+5. ⭐ **排除替代解釋要做到底**：gap 用「開始」或「任何活動」算就失效（93m / 72m 樣本裡 0 筆 C），
+   只有「距上次**完成**」成立 ⇒ 排除了「只是錯開啟動」的簡單解釋。
+6. ⭐ **陳舊待修項會一直污染優先序**：本輪清掉 2 項（TimeoutStopSec、M2.7-highspeed 已修好）
+   + 1 項誤讀（5s timeout 其實是讀了不存在的屬性）。
+   ⇒ **每輪應重新實測待修清單，不可沿用上一輪的狀態欄位。**
+7. ⭐ **歸因要用「時間重疊」而非 id 比對**：`request_run_id` 在 embedded 事件裡對不上（35/35 miss），
+   改用 receipt 的 `[started, finished]` 包含式才歸到 10 個 job。
+
+---
+
+## 📌 七、下一輪（rev24）待辦
+
+1. ⭐ **驗證新判別式**：收集更多 C 事件，檢查「gap[3,5) ∧ conc≥2 ⇒ P(C) 高」是否持續成立。
+   若出現 **gap≥5 的 C** 或 **conc=0 的 C** ⇒ 推翻，需新假設。
+2. ⭐ **測試新假設「恢復瞬間」**：驗證 C 是否真的緊接在「上游流量歸零」之後。
+   代理指標：找出每個 job 的「前一段流量結束時間」，看 C 是否集中在其後 3–5 分鐘。
+3. ⭐ **量化可改善幅度**：若把所有長流 job 改成「上游有流量時進場」，估計能消滅幾筆 C。
+4. **確認 cron job 總數**：34（CLI）vs 41（rev22）——釐清是否 rev22 數錯或中間有 job 被刪。
+5. **族群A/B（2056）**：觀察是否在下次 5h 視窗重置後再爆。
+6. **族群D/E（timeout/dns）**：確認 DNS drop-in 持續有效（目前 16h 零）。
+7. **待 Linder 提報**（4 項，見上）：①恢復瞬間錯開（最高）②stagger 治理 ③充值+恢復 openai ④OAuth/NTP。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程。
+  本輪**未改**（rev22 已把 rowlet 自己的 LLM job 全部移出 C 窗口，曝露＝0，無須再動）。
+- ❌ **其他 agent 的 job（mrmime / roaringmoon / celesteela / charizard / gengar…）屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth 層不可自行改。**本輪未改 config 層，credential 全唯讀。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root（但本輪發現使用者 drop-in 已自行修好 TimeoutStopSec）。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

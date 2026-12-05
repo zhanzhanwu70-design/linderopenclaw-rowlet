@@ -1,0 +1,60 @@
+# Heartbeat Checklist — rowlet (rev50, 2026-12-05 05:21 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev50（🔴🔴🔴 **完整定位 `overloaded_error` 零救援的根因**（程式碼路徑）；同時**修正 rev47/rev49「39ms 即時拒絕」的誤讀**）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev50）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 修正 rev47/rev49：「overloaded 是 39ms 即時拒絕」= 誤讀**
+- 12-05 全部 16 筆 429 的 `elapsedMs`：**min 61.6s / median 124.3s / max 165.5s**（60–300s：16 筆，<1s：0 筆）
+- 對照 12-04（配額耗盡日）429：min 295ms / **median 949ms** / max 260.8s
+- ⇒ **12-05 = 慢殺（過載）；12-04 = 秒殺（配額）**。兩者性質不同，處置也不同
+
+**② 🔴 確認 rev47 結論（runId 精確配對 + 跨日驗證）**
+- 12-05：`overloaded_error` runs **16** 筆 → **fallback decision 0 筆（100% 零救援）**；timeout runs 11 筆 → 22 筆 decision（**100% 救回**）
+- 12-04：`overloaded_error` runs 48 筆 → 零救援 **41（86%）** ⇒ **結構性缺陷，非偶發**
+- 失敗 run 的 stage 指紋 **9/9 一致**：`fallback_prepare_harness ×3 → fallback_resolve_runtime`（不往下走）
+
+**③ 🔴 根因（程式碼全鏈路，兩個獨立缺陷疊加）**
+- **缺陷 A（分類被吃掉）**：`classification-rules-*.mjs` 的 **429 分支無條件回傳 `rate_limit`**，
+  覆蓋了 `FAILOVER_ERROR_TYPE_REASONS` 裡的 `overloaded_error→overloaded`
+  ⇒ `embedded-agent-*.mjs` 裡 `if(D==='overloaded'){ …escalate to model fallback… }` **永不進入**（D 恆為 `rate_limit`）
+  ⇒ `rate_limit` 走 `throwFailure(..., {suspend:true})` ⇒ session 掛起 + throw ⇒ run 直接終結，**連 fallback decision 都不會印**
+- **缺陷 B（候選鏈同源）**：`minimax-portal`（OAuth）與 `minimax`（api-key）**同 baseUrl** `https://api.minimax.io/anthropic/v1`；
+  每個 agent 只有 **1 個** `minimax-portal` OAuth profile（查 9 個 agent 皆同）⇒ profile rotation 無帳號可輪
+  ⇒ 即使分類修好，換候選也只是換認證路徑、底層同一個過載池
+
+## 📌 rev50 待辦
+1. ⭐⭐⭐ **【新·最高】修 429 分支：`overloaded_error` 不應降級成 `rate_limit`** — 根因已定位（`dist/classification-rules-*.mjs`）。需 Linder 授權改碼或升級
+2. ⭐⭐⭐ **【新】`overloaded` 分支應觸發 model fallback** — 修好 #1 後自然生效
+3. ⭐⭐⭐ **處理 MiniMax 過載本身**（provider 端容量）— 12-05 是過載、不是配額
+4. ⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — ⬆️ 升級：目前僅 1 個 profile，rotation 無路可走
+5. ⭐⭐⭐ **調 `retry.provider.maxRetries`（預設 3）／`maxRetryDelayMs`（預設 60s）** — 不變；注意 overloaded 已 retry 至 requestNumber 35
+6. ⭐⭐ **恢復 openai 備援** — ⬆️ 升級：MiniMax 同源 fallback 無效，**跨供應商備援才是唯一有效 fallback**
+7. ⭐⭐ **fallback 鏈改成跨供應商**（如 `minimax-portal/MiniMax-M3 → openai/gpt-5.5 → …`）— ⬆️ 升級
+8. ⭐⭐ **買 MiniMax Credits / 升 Token Plan** — ⬇️ **降級**：對 12-05 類 overloaded **無效**（只對 12-04 配額耗盡有效）
+9. ⭐⭐ **cron job 執行逾時（1200s 上限）** — 不變（rev49 升級項維持）
+10. ⭐ fallback 鏈不一致 / compaction.mode / contextTokens
+11. ⭐ 磁碟 87%、NTP、OAuth、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+
+### 🔴 本輪結案 / 降級的 rev49 待辦
+| rev49 待辦 | 結論 |
+|---|---|
+| #2「處理 `overloaded_error` 零救援」 | ✅ **根因完全定位**：429 分支吃掉 `overloaded` 分類 + 候選鏈同源同帳號（⇒ 拆成新 #1/#2/#4/#6/#7）|
+| #3「買 Credits / 升 Token Plan」 | ⬇️ **降級**：12-05 的 overloaded 與配額無關（median 132s vs 12-04 的 949ms）|
+| rev47「overloaded latency median 39ms」 | 🔴 **撤回**：實測 median **124.3s**（61.6–165.5s）|
+
+## ✅ 本輪健康
+- gateway PID **3367044**（連續第 **19** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 41 = 34 enabled + 7 disabled；今日 cron error 1（gengar Apply Patch failed）；agent_end 錯誤 17 = 16 overloaded + 1 timeout
+- 磁碟 87%（62G free，第 17 輪持平）；mem available 17G；load **0.43 / 0.50 / 0.53**（較前輪 0.78 下降）；uptime 54d
+- probe 紀律 ✅ 本輪 **0 次**（沿用 rev48 讀數，不重複打 API）
+- ⚠️ 環境：無 `sqlite3` CLI ⇒ 續用 Python `sqlite3` mode=ro 直讀各 agent `auth_profile_store`

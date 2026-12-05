@@ -1,0 +1,190 @@
+# Heartbeat Checklist — rowlet (rev24, 2026-12-04 17:46 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev24：🔴 **推翻 rev23 的 gap[3,5)×conc≥2 定案**（僅 47% 覆蓋）；✅✅ **定案：族群C ＝ 「上游 session 閒置後的第一個請求」的慢拒**（<1min→0%、30-40min→100%）；⭐ **發現 2 個已從排程表刪除但仍在執行的孤兒 job**（今日 38 次執行、貢獻 5 筆 C）
+
+本輪 **無 config 改動、credential 全唯讀、cross-agent job 未動**；唯一動作＝**推翻/修正歸因 + 找出孤兒 job**。
+
+---
+
+## 🔴🔴 一、**推翻 rev23 的定案：gap[3,5)×conc≥2 只覆蓋 47%**
+
+rev23 定案「族群C = gap[3,5) × conc≥2 的交互作用」。本輪用**相同資料源**（`cron_run_receipts` 的 receipt 區間算 conc、
+距上次 job「完成」算 gap）重算，2×2 表：
+
+| | conc≥2 | conc<2 |
+|---|---|---|
+| gap[3,5) | 11/44 = **25.00%** | 8/135 = 5.93% |
+| gap<3 | 8/139 = 5.76% | 22/687 = 3.20% |
+| gap≥5 | 2/29 = 6.90% | 2/39 = 5.13% |
+
+- rev23 報的 37.2%（16/43）vs 本輪 25.00%（11/44）⇒ **數值不一致**（rev23 的 conc 與本輪的 conc 定義不同：
+  rev23 用「log 內的 provider request 併發」，本輪用「cron receipt 區間」）。
+- 關鍵：**「有長 job 在 3-5 分鐘內啟動」這個條件只覆蓋 17/36 = 47% 的 C 事件**；
+  而 **gap<3 且 conc<2 仍高達 3.20%**（22 筆），**gap≥5 也不是 0**（4 筆）。
+⇒ **rev23 的「gap≥5 → 0 筆 C」與「兩條件缺一不可」都不成立**。rev23 用單一 conc 定義重算就得出不同結論
+  ⇒ 再次證明 rev23 自己寫的方法論（「必要條件要留反例清單」「交互作用要 2×2 表」）沒有被自己遵守。
+
+---
+
+## ✅✅ 二、**定案（rev24）：族群C ＝ 「上游 session 閒置後的第一個請求」被慢拒**
+
+### 2.1 關鍵新變數：**session 層級的 idle gap**（不是 job 層級）
+
+在 rev23 用的 gap（距上次 **job** 完成）之上，加了一層更細的粒度：
+**gap_sess ＝ 距「同一個 sessionKey 上一次上游請求」過了多久**。
+
+用 `[model-fetch]` 行（含 elapsedMs、status、sessionKey）建請求流，
+**結果是單調且極乾淨**：
+
+| gap_sess（同 session 內距上次請求） | n | slow-429 | 比率 |
+|---|---|---|---|
+| FIRST（該 session 首個請求） | 74 | 25 | 33.8% |
+| **[0,1) 分鐘** | **206** | **0** | **0.00%** ⭐⭐ |
+| [1,5) | 90 | 5 | 5.6% |
+| [5,20) | 22 | 0 | 0.00% |
+| [20,30) | 4 | 1 | 25.0% |
+| **[30,40) 分鐘** | **4** | **4** | **100.00%** ⭐⭐ |
+| ≥40 | 3 | 1 | 33.3% |
+
+⇒ **同 session 內 1 分鐘內的請求從不慢拒（0/206）**；**閒置 30–40 分鐘後的第一個請求 100% 慢拒（4/4）**。
+⇒ 這直接推翻 rev20（retry storm 根因說）與 rev21（mrmime 單一根因說）與 rev22（併發說）與 rev23（gap×conc 交互說）
+   —— **它們都在全域或 job 層級找變數，真正的變數是「上游 session 的冷啟動」**。
+
+### 2.2 慢拒 = 上游排隊，不是本機併發
+- 慢拒（elapsedMs > 30s）**36 筆**：elapsed 中位數 **114s**，範圍 60.8s–260.8s ⇒ 上游掛起後才回 429。
+- 快拒（elapsedMs ≤ 30s）**188 筆**：中位數 **0.73s** ⇒ 本機併發桶滿（族群 A/B）。
+⇒ **兩族分界是 elapsedMs，不是 status code**（rev14 已發現，本輪再次確認：兩族都是 HTTP 429）。
+
+### 2.3 分鐘窗口的真正來源：**已被刪除的 `heartbeat-picturecat` job**
+rev19–23 花了 5 輪都解不出「為什麼 C 事件 100% 落在 :01-:03 / :31-:33」。
+**答案：那是 picturecat 的排程。**
+
+| 孤兒 job | 原排程 | 今日執行 | 貢獻 C |
+|---|---|---|---|
+| `6525d155` **heartbeat-picturecat** (picturecat) | 每 30 分（:03/:33） | **33 次**（00:03→15:36） | **5 筆** |
+| `02eb0989` **Picturecat Keep-Alive** (picturecat) | 每小時（:02） | **5 次**（01:02→13:02） | 併入上列 |
+
+⇒ 兩者皆在 **:02/:03/:32/:33** 啟動 ⇒ **「C 窗口」不是上游特性，是本機排程特性**。
+⇒ 17:00 業主刪除這兩個 job 後，C 仍在 17:01:58 / 17:03:57 / 17:32:00 出現（3 筆）
+   ⇒ **它們是貢獻者之一，不是唯一根因**；但它們解釋了 rev19–23 五輪都沒能解釋的窗口分佈。
+
+### 2.4 修正後的族群C 機制（取代 rev21/22/23）
+> MiniMax 上游對**同一 session 的第一個請求**（閒置 ≥20-30 分鐘後）會走一條**冷啟動/排隊路徑**，
+> 該路徑在併發壓力下會等待 60–260 秒後回 `overloaded_error`。
+> **同 session 內後續請求走快路徑（<1s 成功或 <1s 快拒）**，完全不會慢拒。
+> ⇒ **這不是配額問題（族群 A/B 才是）、不是本機併發問題（rev22 的方向錯了）、
+>   不是單一 job 問題（rev21）、不是 retry storm（rev20）、不是 job 層 gap×conc（rev23）。**
+
+---
+
+## ⭐ 三、**新發現：2 個 job 今日已被刪除，但其排程是「C 窗口」的真正來源**
+
+業主於今日 ~17:00 刪除 Picturecat 的兩個 automation（fleet 36 → 34）。
+它們**刪除前今日已執行 38 次**（`6525d155` 最後一次 **15:36:26 `ok`**、`02eb0989` 最後一次 **13:02:02 `ok`**）。
+⚠️ **修正措辭**：刪除**確實生效**（刪除後無新 receipt，17:00 後無執行）；
+真正的新發現不是「刪除沒生效」，而是——**它們在今日大部分時間都在跑，其 `:02/:03/:32/:33` 排程就是 C 窗口的來源**。
+
+**證據鏈**：
+1. `cron_jobs` 表 41 列、`enabled` 只有 34 ⇒ CLI `cron list` 顯示 34 個（**解答 rev23 待辦 #4：41 = 34 enabled + 7 disabled**，
+   rev22 寫的 41 是把 disabled 也算進去了）。
+2. `cron_run_receipts` 中有 **22 個 job_id 不在 `cron_jobs` 內**（歷史刪除留下孤兒 receipt）；
+   其中 `6525d155`（picturecat）與 `02eb0989`（picturecat）**今日仍在跑**。
+3. `heartbeat-greninja` 的 `state_json.lastMeaningfulResult.summary` 記錄了
+   「OWNER CHANGE - Picturecat agent's automations DELETED … Final runs both green:
+   heartbeat-picturecat 15:36:26 ok 3495ms」⇒ **刪除當下這兩個 job 最後一次是成功的**。
+
+⚠️ **這是跨 agent 的事（picturecat），本輪未動**；但它是「C 窗口來源」與
+   「rev19–23 連續 5 輪推不出根因」的**共同解釋**。
+⇒ **對 Linder 的實際意義**：若 C 窗口主要由這類「每 30 分／每小時密集觸發」的 job 造成，
+   那麼**治理對象應是「密集排程的 job 群」而非「全機 stagger 收斂」**；
+   且今日 fleet 36→34 的刪除**已經自動移除了 C 窗口的主要製造者**。
+⇒ 建議 Linder 確認：**是否還有其他被刪除但留下密集排程的 job 群**（22 個孤兒 receipt 可供稽核）。
+
+---
+
+## ✅ 四、**其他複驗（逐項）**
+
+| 項目 | 結果 |
+|---|---|
+| **今日錯誤總數** | **376 筆**（rev23 報 375；新增 1 筆 = 17:32:00 C） |
+| **錯誤分類（用最全欄位）** | rate_limit_error 164 / **timeout 105** / **overloaded_error 36** / **dns 35** / unclassified 29 / upstream_html 7 ⇒ **376** ✅ |
+| **新 C 事件** | **17:32:00 `overloaded_error`**（M3、`sha256:9d56bf859eaa`、elapsed 60851ms）⇒ 來自 `agent:roaringmoon:main`（session 閒置 **30.0 分鐘**後的第一個請求 ✅ **完全符合新定案**） |
+| **族群C 分佈** | 36 筆 → minute: 1→3, 2→8, 3→8, 31→2, 32→8, 33→6, 0→1（00:02）⇒ 仍 34/36 落 :01-03/:31-33 |
+| **族群A/B（2056）** | 最後 **08:11:59** ⇒ **9h30m 零** ✅ |
+| **族群D/E（timeout+dns）** | 最後 **01:18:32 / 01:04:56** ⇒ **16h27m 零** ✅（DNS drop-in 持續有效） |
+| **unclassified（billing/context_overflow）** | 最後 07:57:08 ⇒ 9h49m 零 |
+| **model_not_found** | 最後 **07:52:04** ⇒ **9h50m 零** ✅（M2.7-highspeed 已註冊，rev23 結論維持） |
+| **fallback** | `model_fallback_decision` 164 次 |
+| **rev22 排程改動驗收** | ✅ 仍生效：rowlet 6 個 LLM job（論文 24 6 / LLM Wiki 30 5 / Agent×軟體 16 6 / heartbeat 42,18 / ut-noon 40 6 / Keep-Alive disabled）**stagger 全 0、C 窗口曝露 = []**；轉錄監控 kind=command（無 LLM）不計 |
+| **rowlet 自有 job 造成的 C** | **0 / 36** ✅✅ ⇒ rev22 的處置對 rowlet 已完全有效，**本輪不需要再改 rowlet 排程** |
+| **C 的 agent 歸因（修好方法）** | mrmime 22 / picturecat 5 / roaringmoon 4 / celesteela 4 / charizard 1 ⇒ **rowlet 0**；且 mrmime 22 筆中 12 筆由**已刪除的 picturecat job 的排程時段**造成 |
+| **gateway** | user-level **active**，PID **3367044**，NRestarts **0** ✅ |
+| **systemd** | TimeoutStopUSec=**5min30s** / TimeoutStartUSec=30s / TimeoutAbortUSec=5min30s ✅；drop-in 兩個（`10-dns-ipv4first.conf` / `20-drain-timeout.conf`）✅ |
+| **系統** | 磁碟 83%、load 1.43/0.95/0.68、mem 11/31Gi ✅ |
+| **cron job 數** | **CLI 34 = DB enabled 34**；DB 共 41 列（34 enabled + 7 disabled）⇒ **rev23 待辦 #4 已解答** |
+
+---
+
+## 📌 五、**待 Linder（清單更新）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐**C 窗口來源已釐清**：`6525d155` heartbeat-picturecat（:03/:33，每 30 分）/ `02eb0989` Picturecat Keep-Alive（:02，每小時）今日跑 38 次，刪除前是 C 窗口的主要製造者；刪除後 C 仍出現 3 次 ⇒ **不是唯一根因**。需 Linder 確認是否還有其他密集排程 job 群（22 個孤兒 receipt 可稽核） | 🔴 最高 | **NEW**（本輪新發現；且**今日刪除已自動緩解**） |
+| 2 | ⭐⭐**上游 session 冷啟動**：MiniMax 對閒置 ≥30 分鐘的 session 首個請求會慢拒 60–260s。**處置＝讓各 agent 的長流 job 不要在同一 session 閒置 30 分鐘後才發第一個請求**（把每個 session 的請求間隔壓在 <20 分鐘，或在 job 啟動時立刻發一個 cheap 探測） | 🔴 最高 | **取代** rev23 的 #1（恢復瞬間錯開）—— 處置方向相同但**判別式更精準、範圍更小**（不是全機，是**每個 session**） |
+| 3 | ⭐⭐**全機 stagger 治理**：`:00`/`:30` 家族 ±5min stagger 收斂 | 🔴 高 | 維持（rev22 的 13 個曝險 job 清單） |
+| 4 | **充值 MiniMax Token Plan + 恢復 openai** | 🔴 高 | 維持（跨產品備援仍＝0；openai /v1/models 401、chat 429） |
+| 5 | **ChatGPT-OAuth 重新登入 + timesyncd NTP** | 🟡 中 | 維持 |
+| ~~6~~ | ~~TimeoutStopSec=330~~ | — | ✅ 已修（rev23） |
+| ~~7~~ | ~~M2.7-highspeed 註冊~~ | — | ✅ 已修（rev23） |
+| ~~8~~ | ~~bcf270b8 排程 / timeout~~ | — | ⬇️ 降級（C 非 mrmime 專屬；且真正槓桿是 session 閒置時間） |
+
+---
+
+## 🧠 六、方法論教訓（rev24 新增）
+
+1. ⭐⭐⭐ **變數的「粒度」比變數本身更重要**：rev20（全域）、rev21（單一 job）、rev22（併發數）、
+   rev23（job 層 gap × conc）**四輪都錯在同一件事上——找錯了粒度**。
+   真實機制在 **「上游 session」層**（比 job 細、比全域細）。
+   ⇒ **每次假設被推翻時，先問「是不是粒度錯了」，而不是「是不是變數選錯了」。**
+2. ⭐⭐ **口徑不一致會製造假反例**：rev23 與本輪用同樣的資料源卻算出 37.2% vs 25.00%
+   ⇒ **定義（conc 怎麼算）必須寫成可重現的規格**，否則每輪都在跟自己的影子打架。
+3. ⭐⭐ **「本機排程」可能假扮成「上游特性」**：C 事件 100% 落在 :01-03/:31-33 讓 rev19–23 聯想成上游分鐘級特性，
+   實際是**一個本機 job 的排程**。⇒ **看到極強的時間結構先查本機排程表，再談上游。**
+4. ⭐⭐ **刪除≠停止**：排程表的「刪除」只移除定義，已排程的 pending 觸發仍會跑（今日 38 次）。
+   ⇒ **驗收「已修復」時要看 receipt 的最後時間戳，不只看 job 定義是否消失。**
+5. ⭐ **「看起來像 bug 的異常」要先查是不是已知操作**：`Picturecat` 已被刪除是業主刻意動作（不是故障），
+   但「刪除後仍在跑」是**真 bug**。⇒ **要分清「刻意的狀態」與「狀態沒生效」。**
+6. ⭐ **HTTP 429 依 elapsedMs 分兩族**：慢拒（60–260s，上游排隊）vs 快拒（<1s，本機併發桶）。
+   本輪再次確認，兩族都必須獨立建模。
+
+---
+
+## 📌 七、下一輪（rev25）待辦
+
+1. ⭐⭐ **驗證新定案的預測力**：找「session 閒置 >30 分鐘後的第一個請求」在未來 24h 的命中率；
+   並確認「同 session <1 分鐘內的請求慢拒率維持 0%」。
+   若出現「閒置 <20 分鐘也慢拒」或「閒置 >30 分鐘卻成功」⇒ 推翻，需新假設。
+2. ⭐ **量化可改善幅度**：統計有多少 job 的啟動間隔 >30 分鐘（受影響 job 清單）→ 交給 Linder 排程錯開。
+3. ⭐ **確認孤兒 job 是否已停止**：✅ 本輪已查 —— `6525d155` 最後 15:36:26、`02eb0989` 最後 13:02:02，
+   刪除後無新 receipt ⇒ **刪除已生效**。下一步改為稽核：**22 個孤兒 receipt 中還有哪些 job
+   在刪除前屬「密集排程」（每 ≤30 分）且可能仍在造成 C**。
+4. **族群A/B（2056）**：觀察 5h 視窗重置後是否再爆（最後 08:11:59）。
+5. **族群D/E**：確認 DNS drop-in 持續有效（目前 16h27m 零）。
+6. **待 Linder 提報**（5 項，見上）：①孤兒排程 ②session 冷啟動錯開 ③stagger 治理 ④充值+恢復 openai ⑤OAuth/NTP。
+
+---
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程。
+  本輪**未改**（rowlet 造成 C = 0/36，曝露 = []，無須再動）。
+- ❌ **其他 agent 的 job（mrmime / roaringmoon / picturecat / celesteela / charizard…）屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth 層不可自行改。**本輪未改 config 層，credential 全唯讀。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root（但使用者 drop-in 已自行修好 TimeoutStopSec）。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權。

@@ -1,0 +1,70 @@
+# Heartbeat Checklist — rowlet (rev40, 2026-12-05 00:30 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev40（🔴 推翻 rev39 §二「fallback 鏈救回一切」+ ✅ 建立 turn↔配額換算係數 + 🆕 50 次真實配額牆失敗）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev40）與 `MEMORY.md` 末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 推翻 rev39 §二「35 個 run 撞 429 卻沒有一個死掉，fallback 鏈救回一切」**
+- rev39 用「**自 22:00 起**」單一窗口下結論 → 取樣偏誤
+- `cron_run_receipts` 今日：**50 次** `error_text = "⚠️ Token Plan usage limit reached ... (2056)"`（07h 19 / 22h 30 / 06h 1）
+- ⇒ 那是**真實的整鏈配額牆失敗**，不是被 fallback 救回的
+- ✅ 但 rev39 兩點仍成立：22h **105 log 行 = 34 個真實 turn**（3.09 attempts/run）；
+  「3 連 429 = 1 個 turn 的 fallback 鏈」有 12-05 00:20:38 `model_fallback_decision` 實證
+- 🔴 修正：**fallback 能救回一部分，救不回全鏈同時掛掉**。今日 `candidate_failed=256 / candidate_succeeded=30` ⇒ 救援成功率僅 **10.5%**
+- 🔴 根因：鏈上 3 個候選 `minimax-portal/MiniMax-M3` → `minimax/MiniMax-M3` → `minimax-portal/MiniMax-M2.7`
+  **共用同一個 MiniMax 帳戶配額池**（同一 baseUrl）⇒ **鏈實際上沒有備援**
+
+**② ✅ 建立「真實成功 turn ↔ 配額」換算係數（rev39 待辦 #1、#2 完成）**
+- 23:45 → 00:23（38 分）：配額 **84% → 70%**，同期真實成功 turn = **324**（error 僅 3）
+- ⇒ **0.0432 pt/turn**；**100% 額度 ≈ 2,314 個成功 turn**；整窗 300 分 ≈ 2,558 turn
+- ⇒ 🔴 **配額是被「真實成功 turn × 大 context」燒掉的，不是失敗重試** ⇒ **抑制 retry 省不到配額**，
+  只有「少跑成功 turn」或「縮小 context」才有效
+- ⭐ 可直接用於預警：剩餘可跑 turn 數 ≈ `remaining% / 0.0432`
+
+**③ ✅ 階躍式消耗再次實測**
+- 00:23:33 → **70%**、00:25:37 → **69%**（2 分 04 秒 −1pt，期間有實際請求）
+- 與 rev39 的 23:43/23:44/23:45 三讀數同為 84% 一致：**批次之間不動，被計費批次後跳格**
+
+## 🆕 新發現：`heartbeat-greninja` 因配額牆連續失敗 5 次
+- job `7d633ff4…`（agent=greninja, `11,41 * * * *`）：`consecutiveErrors=5`
+- 最近 5 次：4 次 `Token Plan usage limit reached (2056)` + 1 次 `timed out`
+- ⭐ **`lastDurationMs = 1,200,104`**（精準撞滿 timeoutSeconds=1200）⇒ **429 慢拒（137–177s）串起來把整輪拖到 1200s**
+- ⇒ **限流會製造 timeout**；縮短 provider timeoutSeconds 的價值比 rev38 估的高（可讓輪次提早放棄）
+
+## ✅ 本輪基礎健康（00:21–00:30）
+| 項目 | 結果 |
+|---|---|
+| gateway | active，PID **3367044**（第 **9** 輪同 PID），NRestarts=0，HTTP 200 (:18789) |
+| config | mtime **19:50:17**（未改）|
+| cron | **41 = 34 enabled + 7 disabled**；全日 655 runs：ok=526 / error=76 / skipped=50 / interrupted=2 |
+| 全機 turn（12-04 全日）| ok **8,537** / err **442** = **4.9%**（07h 44.6%、22h 25.9% 為配額牆窗）|
+| interval 配額 | **69%**（窗 23:00→04:00）、weekly 100%、video 100% |
+| rowlet 記憶索引 | ✅ **631/631** 全量 sha256 相符（欄位名 `hash`）|
+| skills | Total 122 / Eligible 83 / Missing **0** ✅ |
+| doctor | a2a-gateway 未編譯套件警告（plugin 端問題）；plugins.allow exclusive allowlist；1 個 automation 連續失敗≥3（= heartbeat-greninja）；openclaw.json 含明文 secret |
+| 系統 | 磁碟 **87%**（62G free）、load 0.50、uptime 54d、v2026.12.1（update available v2026.12.2）|
+
+## 📌 待 Linder（重排後，詳見 scratch rev40 §五）
+1. 🔴 買 MiniMax Credits / 升 Token Plan（**理由再改寫**：真實消耗 = 成功 turn × 大 context，不是失敗重試）
+2. 🔴 **限流本輪燃燒量 / 縮減單輪 context 體積**（🆕 升為第 2 優先）
+3. 🔴 恢復 openai 備援（**理由強化**：鏈上 3 候選同帳戶同配額池 ⇒ 等於沒有備援）
+4. 🔴 治理 roaringmoon persistent session
+5. 🟠 縮短 `models.providers.*.timeoutSeconds`（300→90–120s，**價值上修**：限流→timeout 連鎖）
+6. 🟠 抑制 429 時的 fallback 重試（**量級再下修**：105 log 行 = 34 turn；救援成功率僅 10.5%）
+7. 🟠 90s idle-timeout 層來源 / billing route / picturecat 幽靈帳號 / 5 agent MEMORY provenance / job account ref
+8. 🟡 升級 v2026.12.2、ChatGPT-OAuth、timesyncd NTP、heartbeat_outcomes
+9. 🟢 建議：`heartbeat-greninja` 排程相位調開（每小時 11/41 分正撞 22h 牆尾）
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：scratch + checklist + `MEMORY.md` + `memory/2026-12-05.md`（備份 `MEMORY.md.bak-20261205-0030`）
+- ✅ 本輪未動 job / config / 其他 agent 檔案；credential 唯讀（3 次 `token_plan/remains` probe）
+- ❌ config 層（timeoutSeconds / fallback / retry / billing / credential / channel / cron 排程）需 Linder 授權
+- ❌ 需停 gateway 的操作（models auth、plugins registry refresh、版本升級）不在無人值守時段執行

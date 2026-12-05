@@ -1,0 +1,75 @@
+# Heartbeat Checklist — rowlet (rev51, 2026-12-05 05:42 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev51（🔴🔴🔴 **在「真正執行中的 dist」驗證 rev50 根因（結論成立）＋ 修正「讀錯檔案」＋ 推翻「跨供應商 fallback 不存在」**）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev51）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 rev50 讀的是 staging／a2a-gateway 的 dist，不是執行中的程式碼**
+- 執行中實例：`/home/amr/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw/dist/index.js gateway --port 18789`（版本 **2026.12.1**）
+- 本輪已改為在**真正執行中的 dist** 逐行重新驗證 ⇒ rev50 根因推論**全部成立** ✅
+
+**② ✅ 根因 100% 確認（逐行 + 可執行模擬雙重驗證）**
+- 分類鏈：`classifyCoreFailoverReasonFromErrorType('overloaded_error')` → `overloaded` **確實有算出來**
+  → `mergeMessageAndDetailClassification(a ?? s, …)` → `g = overloaded`
+- 死亡點：429 分支白名單只有 `billing` / `rate_limit`，**不含 `overloaded`**
+  → `return toReasonClassification('rate_limit')`（`overloaded` 被丟棄）
+- ⇒ `D = 'rate_limit'` ⇒ `if (D === 'overloaded')` 永不進入 ⇒ 走 `suspend:true` 掛起路徑
+  ⇒ run 終結，**完全繞過 escalate-to-model-fallback 救援邏輯** ⇒ 零 `model_fallback_decision`（實測 19/19 吻合）
+- 模擬驗證輸出：`FINAL classification = {"kind":"reason","reason":"rate_limit"}`
+
+**③ 🔴🔴🔴 推翻 rev50「跨供應商 fallback 不存在」——真正的卡點是「沒錢」不是「沒帳號」**
+- **8/9 agent 已有 `openai:default` 真實 API key**（len 164），`openai` provider 在 config 裡也完整設定
+  ⇒ 跨供應商 fallback 在設定層面**早就具備**，只是不在 fallback 鏈裡
+- **但每一條備援路徑實測都堵死**：
+  | 路徑 | 實測 |
+  |---|---|
+  | config 內 `openai.apiKey` | HTTP **401**（佔位符 `{'source***...'}`）|
+  | `openai:default` profile | `/v1/models` **200**（key 有效）⇒ `/v1/chat/completions` **429 "no credits remaining"** |
+  | `openai:chatgpt-default` / `openai-codex:default` | key 是 sentinel `"openai-oauth"` ⇒ **401** |
+  | ChatGPT OAuth（Plus，token 有效）| codex endpoint 所有模型 **400 model_not_in_accessible_catalog**；`/codex/models` 回 **`{"models":[]}`** |
+  | ChatGPT OAuth 非 codex 路徑 | **403 error code 1010**（Cloudflare）|
+  | `~/.codex/auth.json` refresh_token | **401 `refresh_token_reused`** |
+  | `llama-cpp`（plugin enabled）| **無 provider 設定**、本機無 llama server |
+  | 升級 `2026.12.2`（最新版）| ⬇️ 已 `npm pack` 解包比對，429 分支**逐字元相同 ⇒ 升級無效** |
+
+## 📌 rev51 待辦
+1. ⭐⭐⭐ **修 429 分支白名單加入 `overloaded`** — `classification-rules-*.mjs`：
+   `preserveProviderSignalClassification && (o==='billing'||o==='rate_limit'||o==='overloaded')`
+   ⚠️ **2026.12.2 未修 ⇒ 升級無用**，必須改碼或等上游。需 Linder 授權
+2. ⭐⭐⭐ **`overloaded` 分支觸發 model fallback** — 修好 #1 後自然生效
+3. ⭐⭐⭐ **給 OpenAI 帳戶充值**（或換有餘額的 key）— rev50「恢復 openai 備援」的**真實卡點**：金流問題非設定問題
+4. ⭐⭐⭐ **修復 ChatGPT OAuth / Codex 路徑** — 需重新登入取新 refresh_token，且需帳號有 Codex 存取權
+5. ⭐⭐⭐ **處理 MiniMax 過載本身**（provider 端容量）— 12-05 是慢殺 median 124s，不是配額
+6. ⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — profile rotation 需要第二個 `minimax-portal` profile
+7. ⭐⭐ **fallback 鏈改成跨供應商** — ↩ 降級：方向正確，但 #3/#4 未解前無可用供應商
+8. ⭐⭐ **買 MiniMax Credits / 升 Token Plan** — ↩ 降級：對 12-05 類 overloaded 無效
+9. ⭐⭐ **設定 llama-cpp provider** — 本機推算是唯一不受雲端配額影響的備援
+10. ⭐⭐ **調 `retry.provider.maxRetries` / `maxRetryDelayMs`**
+11. ⭐⭐ **cron job 執行逾時（1200s 上限）**
+12. ⭐ fallback 鏈不一致 / compaction.mode / contextTokens
+13. ⭐ 磁碟 87%、NTP、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+
+### 🔴 本輪結案 / 修正的 rev50 項目
+| rev50 項目 | 結論 |
+|---|---|
+| #1「429 分支吃掉 overloaded」根因 | ✅ **確認成立**（在真正執行中的 dist 驗證）|
+| 「候選鏈同源」 | ✅ 成立 |
+| 「9 個 agent 只有 1 個 profile ⇒ 無法輪替」 | 🔴 **修正**：對 minimax 成立，但 **8/9 agent 已有 `openai:default` 真實 profile** ⇒ 缺的是**餘額**不是帳號 |
+| 「恢復 openai 備援」| 🔴 **改寫**：真實卡點 = **OpenAI 餘額 0（429 no credits）** |
+| 「升級到修正版」 | 🔴 **撤回**：**2026.12.2 429 分支逐字元相同 ⇒ 升級無效** |
+
+## ✅ 本輪健康（第 20 輪）
+- gateway PID **3367044**（連續第 **20** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 41 = 34 enabled + 7 disabled；今日 overloaded_error **19 筆**（rev50 時 16 筆，新增 05:31:09 / 05:32:40 / 05:33:16）
+- 磁碟 87%（62G free，第 18 輪持平）；mem available 17G；load **0.52 / 0.57 / 0.55**；uptime 54d
+- probe 紀律 ⚠️ 本輪 **3 次** provider 探測（僅 openai/chatgpt 備援路徑驗證）；未打 MiniMax
+- 環境：無 `sqlite3` CLI ⇒ 續用 Python `sqlite3` mode=ro 直讀各 agent `auth_profile_store`

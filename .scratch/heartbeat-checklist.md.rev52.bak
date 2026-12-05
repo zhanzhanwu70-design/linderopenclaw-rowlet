@@ -1,0 +1,73 @@
+# Heartbeat Checklist — rowlet (rev52, 2026-12-05 06:30 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev52（🔴🔴🔴 **推翻「fallback 決策數 = 救援數」的前提**；**證實 `reason: undefined` 的 candidate_failed 其實不是錯誤（LiveSessionModelSwitchError）**）
+
+**完整版見 `heartbeat-rowlet-scratch.md`（rev52）末段。**
+
+## ⭐ 本輪三大結論
+
+**① 🔴 rev47/rev50「overloaded 零救援」的前提錯了一層**
+- 今日 `model_fallback_decision` 共 **26 筆 / 13 個 distinct runId**；與 overloaded runs 做 **runId 精確配對 ⇒ 交集 = 0**
+  ⇒ **rev51「overloaded 零救援」仍然成立** ✅（交集為 0 是更強的證明）
+- **但**這 13 筆是 **另一族事件**（rev47–rev51 從未拆開）：lane 一律 `cron-nested`、`errorHash` 全為 `sha256:d6a67250f6f2`、
+  `reason/status/code/httpCode/providerErrorType` **全 undefined**、每次 attempt 1 failed → attempt 2 succeeded、
+  時間點固定 **:17:29 / :48:29**（每 30 分鐘，13/13 零誤差）
+
+**② ✅ 這族事件根本不是錯誤 —— 是 `LiveSessionModelSwitchError`**
+- 執行中 dist 逐行驗證（`model-fallback-runner-CRWqezxK.mjs`）：`if (B instanceof LiveSessionModelSwitchError)` 分支裡
+  `new FailoverError(t, {reason:'unknown'})` **reason 寫死** ⇒ 產生「reason undefined + 假 candidate_failed」
+- transcript 交叉驗證（決定性）：rowlet agent SQLite 內直接讀到
+  `"Model switched from minimax-portal/MiniMax-M3 to minimax/MiniMax-M3 (unknown)."`
+  ⇒ **(unknown) 字面對上 `d6a67250f6f2` 這族**（全庫 42 筆 (unknown) ≈ log 45 筆，差 3 筆為跨日邊界）
+- **執行結果 100% 成功**（transcript 尾端：「Keep-alive 巡檢完成（06:17，第 22 輪），全綠」）
+
+**③ 🔴 多燒一次 attempt 的自持迴圈**
+- `prepareLiveModelSwitchAfterRun`：fallback 成功切到 `minimax`(api-key) 後 → session entry 的 `liveModelSwitchPending` 被設 true
+  → **下一輪**拋 `LiveSessionModelSwitchError` → 再導向一次候選 ⇒ **每次 cron 固定多燒 1 次 provider 請求**
+- `:17/:48` 節奏來源 = `Rowlet 轉錄監控` cron（`*/5 * * * *` + staggerMs 300000 ⇒ 實際生效點落 :17/:48）
+- ⇒ 一天約 **48 次**無謂 provider 請求
+
+## 📌 rev52 待辦
+1. ⭐⭐⭐ **修 429 分支白名單加入 `overloaded`** — `classification-rules-*.mjs`：
+   `preserveProviderSignalClassification && (o==='billing'||o==='rate_limit'||o==='overloaded')`
+   ⚠️ **2026.12.2 未修 ⇒ 升級無用**，必須改碼或等上游。需 Linder 授權
+2. ⭐⭐⭐ **`overloaded` 分支觸發 model fallback** — 修好 #1 後自然生效
+3. ⭐⭐⭐ **給 OpenAI 帳戶充值**（或換有餘額的 key）— 真實卡點 = **OpenAI credits = 0**（金流問題非設定問題）
+4. ⭐⭐⭐ **修復 ChatGPT OAuth / Codex 路徑** — 需重新登入取新 refresh_token，且需帳號有 Codex 存取權
+5. ⭐⭐⭐ **處理 MiniMax 過載本身** — 今日 21 筆 overloaded **全部落在 :02 / :32（±3 分）**，慢殺 61–178s
+6. ⭐⭐ **第二張獨立 MiniMax Token Plan 卡／帳號** — profile rotation 需要第二個 `minimax-portal` profile
+7. ⭐⭐ **fallback 鏈改成跨供應商** — ↩ #3/#4 未解前無可用供應商
+8. ⭐⭐ **買 MiniMax Credits / 升 Token Plan** — ↩ 對 12-05 類 overloaded 無效
+9. ⭐⭐ **設定 llama-cpp provider** — 本機推算是唯一不受雲端配額影響的備援
+10. ⭐⭐ **調 `retry.provider.maxRetries` / `maxRetryDelayMs`**
+11. ⭐⭐ **cron job 執行逾時（1200s 上限）**
+12. ⭐ fallback 鏈不一致 / compaction.mode / contextTokens
+13. ⭐ 磁碟 87%、NTP、v2026.12.2、doctor a2a-gateway、picturecat 幽靈帳號、5 agent MEMORY provenance
+14. 🆕 ⭐⭐ **消除 live-model-switch 多燒 attempt 的迴圈** — 讓 session 在 fallback 後同步記錄實際使用的 provider
+    （或清掉 `liveModelSwitchPending`）⇒ 需改 `live-model-switch-*.mjs`，需 Linder 授權
+
+### 🔴 本輪結案 / 修正的 rev51 項目
+| rev51 項目 | 結論 |
+|---|---|
+| #1「429 分支吃掉 overloaded」根因 | ✅ **仍成立**（今日 21 筆 overloaded 仍零 fallback decision）|
+| #3「OpenAI 餘額 0 是真卡點」| ✅ 仍成立 |
+| #4「ChatGPT OAuth 需重登入」| ✅ 仍成立 |
+| 「升級 2026.12.2 可解」| 🔴 **仍撤回**（升級無用，需改碼）|
+| 🆕「今日 fallback decision 26 筆 ⇒ 26 次救援」 | 🔴 **修正**：只有 13 筆是真失敗；另 13 筆是 **LiveSessionModelSwitchError 雜訊**（並非錯誤，且救援 100% 成功）|
+| 🆕「overloaded 零救援 ⇒ fallback 鏈整體失效」 | 🔴 **修正**：fallback 鏈**正常運作**（timeout/billing/auth 各族都有成功救援）；只有 **overloaded 這一族**被 429 分支擋掉 |
+
+## ✅ 本輪健康（第 21 輪）
+- gateway PID **3367044**（連續第 **21** 輪同 PID）`NRestarts=0`、active；health HTTP **200** (:18789)
+- config mtime 仍 `2026-12-04 19:50:17`（本輪未動）
+- cron 今日（00:00 起）**222 ok + 2 running + 1 error**（gengar 1 筆）⇒ 錯誤率 **0.45%**
+- 今日 overloaded_error **21 筆**（rev51 時 19 筆；新增 06:03:20 / 06:03:46），**全部 :02/:32 ±3 分**
+- 今日 fallback decision **26 筆 / 13 runs**（13 筆假失敗 + 13 筆真失敗）
+- 磁碟 87%（60G free）；mem available 17G；load **2.86 / 3.47 / 1.94**（明顯抬高，多 agent 同時跑）；uptime 54d 12h
+- probe 紀律 ✅ 本輪 **0 次** provider 探測
+- 環境：無 `sqlite3` CLI ⇒ 續用 Python `sqlite3` mode=ro（複製 DB 到 /tmp 後唯讀）

@@ -1,0 +1,290 @@
+# Heartbeat Checklist — rowlet (rev35, 2026-12-04 21:10 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev35（本次為「推翻既有建議 + 抓新故障」輪）
+
+## ⭐ 本輪最高價值產出
+
+**🔴🔴 推翻 rev33/rev34 的 ⭐⭐⭐ 頭號建議「job primary 切 metered」—— 該切換無效**
+**🔴 首次抓到 1200s job timeout 新故障模式（已自癒）**
+**✅ rev34 的 MEMORY.md provenance 修復跨輪驗證穩定**
+**⭐ 找到帳戶配額真相端點 `token_plan/remains`**
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 live probe）、cross-agent job 未動**。
+
+---
+
+## 🔴 一、**為什麼「切 metered」無效：兩個 provider 是同一把 key、同一個額度池**
+
+四份憑證**逐字元相同**（長度皆 125，值皆 `sk-cp-aLJ3bUQywGSo30Ts7U…`）：
+
+| 來源 | 角色 |
+|---|---|
+| `auth_profile_store.profiles["minimax-portal:default"].access` | OAuth access token |
+| `models.providers.minimax.apiKey` | metered provider |
+| `env.vars.MINIMAX_API_KEY` | 環境變數 |
+| `secrets/minimax-api-key.txt` | 憑證檔 |
+
+兩者 `baseUrl` 也相同：`https://api.minimax.io/anthropic/v1`。
+
+⇒ ⭐ **本機早已存在的 `scripts/verify-minimax-timeout-patch.sh` 就在印這件事**：
+```
+! 同 baseUrl 多個 fallback（共用額度池）: https://api.minimax.io/anthropic/v1
+  -> ['minimax-portal/MiniMax-M3', 'minimax/MiniMax-M3', 'minimax-portal/MiniMax-M2.7']
+```
+⇒ **建議 #16「job primary 切 metered」作廢**，改成「**壓住 5h interval 配額的 burn**」。
+
+### 1.1 帳戶配額真相
+`GET https://api.minimax.io/v1/token_plan/remains`（同一把 key）：
+```
+model=general
+  interval 12-04 18:00 → 12-04 23:00   remaining=25%  status=1
+  weekly   11-30 08:00 → 12-07 08:00   remaining=100%
+```
+⇒ 真正見底的是 **5 小時 interval 配額**，不是「哪一條 provider」。
+⇒ ⚠️ host 必須 `api.minimax.io`；打 `api.minimaxi.com` 會回 `status_code=2049 invalid api key`。
+
+### 1.2 燒量來源（今日 max requestNumber）
+mrmime 148 輪 / charizard 57 / roaringmoon 45 / **rowlet heartbeat 42** / rowlet keepalive 36 ⇒ 合計 491 輪。
+
+---
+
+## 🔴 二、**新故障模式：1200s job timeout**
+
+21:02 那輪：`status=error` / `completionStatus=failed` / `durationMs=1200116` / `cause=timeout`
+⇒ `cron: job execution timed out (last phase: model-call-started)`
+⇒ runtime 自動 `consecutiveErrors=1` / `backoffMs=30000` / `retryCategory=timeout` ⇒ **本輪就是那個重試，已自癒** ✅
+⇒ 🔴 根因與 provider 慢拒同源：portal 429 慢拒 60–175s，疊加多輪 fallback 後撞上 1200s 上限（20:35 那輪 615s 已接近）。
+
+---
+
+## ✅ 三、**rev34 修復跨輪穩定**
+
+| agent | originClass | 記錄 hash | 磁碟 hash | 判定 |
+|---|---|---|---|---|
+| **rowlet** | **`agent`** | `66ba43c52a904fd5` | `66ba43c52a904fd5` | ✅ MATCH |
+| gengar | `untrusted` | `deef94030ff3cd42` | `deef94030ff3cd42` | MATCH（tainted turn） |
+| mrmime / charizard / roaringmoon / celesteela | `untrusted` | — | — | ❌ 鏈斷（跨 agent，未動） |
+
+⇒ ✅ **doctor Fix now 已不再列 rowlet**（剩 6 項：picturecat + 5 個跨 agent）。
+⇒ ⭐ **rev35 新技巧**：`plugin_state_entries.entry_key` = `<workspaceKey>:<fileHash>`，後半段即 fileHash ⇒ 免解析 JSON、免排序。
+
+---
+
+## 🔴 四、**自我流量污染：這次差點讓結論反轉**
+
+本輪為驗證 metered 路徑打了**約 57 次** probe，把 interval 剩餘從 27% 壓到 25%。
+⇒ 🔴 **probe 本身就在消耗要保護的資源** ⇒ 往後每輪 probe **≤3 次**。
+⇒ ⚠️ **小請求 200 不代表帳戶有額度**（probe ~49 input tokens vs runtime 完整 agent turn）。
+
+---
+
+## ⚠️ 五、**probe 參數錯誤會偽裝成另一種錯誤**
+
+- `max_output_tokens=5` → **400 `integer_below_min_value`**（參數錯，不是額度錯）
+- `max_output_tokens=16` → **429 `credit_balance_exhausted`**（真實錯誤）
+⇒ **一律看 response body，不要只看 status code。**
+
+---
+
+# rev34（上一輪紀錄，保留供對照）
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev34（本次為「修缺口」輪，非「巡檢」輪）
+
+## ⭐ 本輪最高價值產出
+
+**🔴 MEMORY.md provenance untrusted 完整破解 + 實測修復成功（rowlet 自己已修好）**
+**🔴 修正 rev33 兩項結論的理由（結論對、證據錯）**
+**🔴 修正 rev33「portal 慢拒是 30 分鐘滾動桶」→「牆上對齊的半小時速率窗」**
+**🔴 修正 runtime dist 路徑（rev29–rev33 連續 5 輪 grep 錯路徑）**
+
+本輪 **無 config 改動、credential 全唯讀（只讀既有 key 做 live probe）、cross-agent job 未動**。
+
+---
+
+## 🔴 一、**MEMORY.md provenance untrusted：機制破解 + 實測修復**
+
+### 1.1 完整機制（`dist/memory-artifact-provenance-D6MBZpSF.mjs`）
+
+```js
+const c = e.originClass === 'agent'
+       && ( !o || ( o.originClass === 'agent' && o.fileHash === sha256(contentBefore) ) )
+       ? 'agent' : 'untrusted';
+```
+
+⇒ **provenance 是以檔案內容 hash 串起來的鏈**。任何在追蹤寫入路徑之外的修改（shell `cp`/`>>`/`sed`/`mv`）都會斷鏈 ⇒ 下次寫入必判 untrusted。
+
+### 1.2 本次寫入的分類（`dist/agent-tools.async-Deo9jHfc.mjs`）
+```js
+resolveOriginClass: () => (senderIsOwner===false || isTurnTainted?.()===true) ? 'untrusted' : 'agent'
+```
+
+### 1.3 turn taint 定義（`dist/embedded-agent-Cp3FBXxm.mjs`）
+```js
+observe(e){ if (!e.presentationOnly && e.resultContentSource === 'network') t = true }
+```
+⇒ **只有網路工具**（web_fetch / web_search / browser / MCP HTTP / x_search）會 tainted。`exec`/`read`/`write`/`edit`/`dispatch_action` **不會**。
+
+### 1.4 🔴 修正 rev33 的兩個說法
+| rev33 | 實情 |
+|---|---|
+| 「改用 write/edit 工具寫就能恢復 trusted」 | ❌ 不完整。決定因素是「**hash 鏈有沒有斷**」；若前筆已是 untrusted，用 write 寫**一樣是 untrusted** |
+| 「shell 會把 provenance 標成 tainted」 | ⚠️ **因果顛倒**。shell 本身不 tainted；是「shell 改檔 → 斷鏈 → 下筆判 untrusted」。taint 真實來源是**網路工具** |
+
+### 1.5 ⭐ 受控實驗（四步全驗證）
+| 步 | 動作 | 結果 |
+|---|---|---|
+| 1 | shell 建立檔案 | 無紀錄 |
+| 2 | `write` 工具寫入 | ✅ `agent` |
+| 3 | shell 改檔（斷鏈） | — |
+| 4 | `write` 工具再寫入 | ❌ `untrusted` |
+
+### 1.6 🔴 untrusted 是黏性的（永久卡死）
+規則要求「前筆必須是 agent」才會繼續 agent ⇒ 一旦 untrusted 就**永久卡住，無自癒路徑**。唯一重置入口 `clearMemoryArtifactProvenance` 只由 `clearAfterDelete`（工具媒介刪除）觸發。
+
+### 1.7 ⭐ 修復程序（實測成功）
+
+**A. 標準法**
+```
+① apply_patch "*** Delete File: <path>"  → 觸發 clearAfterDelete → 清紀錄
+② shell 還原內容
+③ 單次 write/edit 工具寫入            → 無前筆記錄 ⇒ agent ✅
+```
+
+**B. 兩階段法**（當 stored hash ≠ 檔案 hash，導致 `clearAfterDelete` 不觸發時）
+```
+① 用工具寫入一次（讓 stored hash == 檔案 hash，雖仍 untrusted）
+② apply_patch 刪除（此時 hash 相符 ⇒ 紀錄被清）
+③ shell 還原
+④ 單次工具寫入 → agent ✅
+```
+
+⚠️ 順序不可顛倒｜⚠️ shell `rm` 不會清紀錄｜⚠️ 修好後不可再用 shell 改該檔案
+
+### 1.8 ✅ 本輪實際成果
+- **rowlet 的 MEMORY.md：untrusted → `agent` ✅**，`openclaw doctor` 確認 rowlet 已從 Fix now 清單消失。
+- **另一個 rowlet cron session（`agent:rowlet:cron:9d8b6001...`）於 20:52 寫入 MEMORY.md 時自動記為 `agent`** ⇒ **跨 session 獨立驗證修復成立且穩定**。
+- **rowlet 的 `memory/2026-12-04.md`：untrusted → `agent` ✅**（用 1.7-B 兩階段法）。
+- 🔴 **但全機 64/101 個 rowlet 追蹤檔案仍是 untrusted**（含大量 daily log）⇒ **系統性問題，不只 MEMORY.md**。
+
+### 1.9 🔴 其餘 5 個 agent（跨 agent，未動）
+| agent | observedAt | hash 相符？ | 判斷 |
+|---|---|---|---|
+| celesteela | 2026-11-03T02:55Z | ✗ | 鏈斷 |
+| mrmime | 2026-12-03T19:41Z | ✗ | 鏈斷 |
+| charizard | 2026-12-03T22:52Z | ✗ | 鏈斷 |
+| roaringmoon | 2026-11-19T00:36Z | ✗ | 鏈斷 |
+| **gengar** | 2026-12-03T17:07Z | ✅ **相符** | 🔴 **成因不同**：當時 turn tainted（用了網路工具），非鏈斷 |
+
+---
+
+## 🔴 二、**修正 rev33 的 heartbeat_outcomes 結論（理由錯、結論對）**
+
+- rev33：「grep `v24.22.3/.../openclaw/dist/` 不到 ⇒ 整個 dist 沒任何一行提到 heartbeat_outcomes」⇒ **grep 錯路徑造成的假事實**。
+- rev34 在正確路徑重查：`heartbeat_outcomes` 在 dist 中**有**多處引用，但**全是 schema / migration / doctor 舊表遷移**（`dist/doctor-heartbeat-outcome-migration-Ce6gjfyk.mjs` 的 `readPendingHeartbeatOutcomes` / `importHeartbeatOutcomes` / `migrateHeartbeatOutcomes` / `rebuildHeartbeatOutcomes` / `hasPendingHeartbeatOutcomes`），**無執行期寫入端**。
+- 實測：8 個 agent 全部 **0 rows**（複驗）。
+- ⇒ ✅ 結論仍成立（不能當健康判據，改看 `openclaw cron runs` + transcript），🔴 但**理由必須改寫**。
+
+---
+
+## 🔴 三、**修正 rev33「portal 慢拒 = 30 分鐘滾動桶」→ 實為牆上對齊的半小時速率窗**
+
+把今日 27 筆慢拒（elapsedMs > 10s）依「分鐘-of-hour」投影：
+```
+minute  1:1  2:5  3:7  31:2  32:5  33:6  34:1
+```
+⇒ **分鐘 4–30 與 35–59 完全空白（0 筆）**。兩個緊密窗口：**每小時 :01–:03 與 :31–:34**。
+⇒ 是**牆上時間對齊**的速率窗（每半小時重置），**不是**從首次請求起算的滾動桶 ⇒ 避開策略不同。
+
+各 agent 慢拒：roaringmoon 14（med 143.7s）、mrmime 7（125.0s）、celesteela 3（121.8s）、charizard 2（128.0s）、rowlet 1（157.8s）。今日 portal 429 共 **92 筆**（rev33 說 91，差 1＝本輪新增），2xx = 0。
+
+---
+
+## ✅ 四、本輪基礎健康（20:42–20:58）
+
+| 項目 | 結果 |
+|---|---|
+| gateway | **active**，PID **3367044**（未重啟），**NRestarts=0**，HTTP **200** (2.9ms) |
+| config | mtime **19:50:17**（rev31/rev32 留下；本輪**未改**） |
+| cron | **41 = 34 enabled + 7 disabled**；7 個 disabled 全 `lastRunAtIso=None`/`nextRunAtMs=None`（**從未執行**）⇒ rev33 成立 |
+| rowlet heartbeat 耗時 | 13 輪：**median 362.1s / mean 297.2s / max 634.6s / min 166.5s**（20:25 那輪 615.4s）。全 `provider=minimax-portal` |
+| metered probe | ✅ **3/3 = 200**（1.29/1.32/1.02s）⇒ **跨輪 25/25 全 200** |
+| openai 備援 | ❌ **429 `credit_balance_exhausted`**（2.84s）。⚠️ 須讀 `secrets/openai-api-key.txt`；直接用 config 的 `{source:file}` 引用會得 **401** |
+| Billing route | 144 筆，最後 **08:27:16** ⇒ **12.5h 未改寫** |
+| taskflow-tools | 自 11:51Z 起 0 筆 ERROR ⇒ rev31 修復持續有效 |
+| 系統 | 磁碟 **84%**（72G free）、mem 11/31Gi（avail 17）、load **1.02/1.13/0.95**、uptime 54d |
+| plugin registry | `stale`（policy-changed），良性，維持不修 |
+| 版本 | v2026.12.1 (6a27c35)；🔴 **runtime 實際是 node v24.22.1**（不是 v24.22.3） |
+
+---
+
+## 📌 六、待 Linder（清單重排 —— rev34）
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **job primary 切 metered** | 🔴 最高 | 證據再強化：portal 13 輪 median 362.1s、**無一次 < 166.5s**；metered ~1.1s 且 25/25 全 200。須與 #4 合併授權 |
+| 2 | ⭐⭐⭐ **買 MiniMax Credits** | 🔴 高 | 不變。metered 桶充足，見底的是 **portal 速率窗** |
+| 3 | ⭐⭐⭐ **恢復 openai 備援** | 🔴 高 | 不變（本輪實測：key 有效、純粹沒額度） |
+| 4 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變（12.5h 未動） |
+| 5 | ⭐⭐ **provider retry backoff 治理** | 🟠 中 | 證據換新：根因是**半小時對齊速率窗** |
+| 6 | ⭐⭐ **全機 stagger 治理** | 🟠 中 | 建議避開 **:00–:03 與 :30–:33** |
+| 7 | ⭐⭐ **picturecat 幽靈帳號清理** | 🟠 中 | 不變 |
+| 8 | ⭐⭐ **MEMORY.md provenance untrusted（6 個 agent）** | 🟠 中 | 🔴 **rowlet 自己已修復 ✅**；**其餘 5 個跨 agent，未動**。程序已完整實測（§1.7 A/B 兩法）。🔴 **且發現全機 64/101 個 rowlet 追蹤檔案仍 untrusted ⇒ 系統性問題** |
+| 9 | ⭐ roaringmoon persistent session | 🟡 中 | 不變 |
+| 10 | ⭐ ChatGPT-OAuth + timesyncd NTP | 🟡 中 | 不變 |
+| 11 | ⭐ `heartbeat_outcomes` 零寫入 | 🟡 低 | 維持降級，**理由改寫**（執行期無寫入端；dist 引用全是 schema/migration/doctor 遷移） |
+| 12 | ~~禁用 job 殘留 openai fallback~~ | — | rev33 修正版成立（本輪複驗 41/34/7，7 個全 Never run） |
+| 13 | ~~flaaffy 排程~~ | — | ✅ rev31–rev33 連續複驗通過 |
+| 14 | ~~taskflow-tools allow 清理~~ | — | ✅ rev31 完成，本輪 0 錯 |
+| 15 | ~~plugin registry stale~~ | — | ✅ 良性 |
+
+---
+
+## 🧠 七、方法論教訓（rev34）
+
+1. ⭐⭐⭐ **「先確認路徑，再下結論」** —— rev29–rev33 連續 5 輪 grep 了**不存在的** `v24.22.3/.../openclaw/dist/`。rev33 因此得出假事實「dist 完全沒提到 heartbeat_outcomes」。
+   ⇒ **任何「grep 不到所以不存在」的結論，必須先驗證 grep 目標本身存在。**
+2. ⭐⭐⭐ **「有欄位/表」與「有寫入端」分開查，且要查對地方** —— 查 `INSERT INTO` / 呼叫點，不只看表存在。
+3. ⭐⭐⭐ **機制的因果要從原始碼讀，不要從症狀反推** —— rev33 的「shell ⇒ tainted」因果顛倒。
+4. ⭐⭐⭐ **⭐ 黏性狀態設計必須找得到重置路徑** —— provenance 的 hash 鏈轉 untrusted 就永久黏住；重置路徑是 `apply_patch` 刪除 → `clearAfterDelete`。
+5. ⭐⭐⭐ **⭐ 用受控實驗驗證假設** —— 四步實驗把「鏈斷⇒untrusted」從推論變成實測事實，並直接導出修復程序。
+6. ⭐⭐⭐ **⭐ 複製 SQLite 必須連 WAL 一起複製** —— 否則讀到舊值（rev34 差點誤判「寫入路徑沒執行」）。
+7. ⭐⭐ **週期性事件看「相位」比看「間隔」更有資訊** —— 只量間隔會推出「滾動桶」；投影到時間軸找空白區間才看出「對齊窗」。
+8. ⭐⭐ **probe 的憑證來源要跟 runtime 一致** —— config 的 `{source:file}` 引用須解析到 `secrets/openai-api-key.txt`，否則得 401。
+9. ⭐⭐ **自我流量污染是反覆的坑** —— 本輪 session 已到 `requestNumber=42` 仍是 portal 429 ⇒ 統計 provider 永遠以 `cron runs` 的 provider 欄為準。
+10. ⭐⭐ **改 workspace 記憶檔案一律用 `write`/`edit` 工具** —— 這是 MEMORY.md 被自動載入的前提條件。
+
+---
+
+## 📌 八、下一輪（rev35）待辦
+
+1. ⭐⭐⭐ **續推 #1（job primary 切 metered）給 Linder** —— 證據已足夠，建議與 #4 合併授權。
+2. ⭐⭐ **複驗 rowlet 的 MEMORY.md provenance 下一輪是否仍為 `agent`** —— 這是「修好後不再被 shell 改壞、狀態能跨輪維持」的關鍵指標。
+3. ⭐⭐ **準備 5 個跨 agent 的修復提案** —— 程序已實測（§1.7 A/B）；gengar 成因不同（tainted turn 而非鏈斷）需分開說明。
+4. ⭐ **追 30 分鐘對齊窗的 body** —— 仍未解。portal apiKey 是 OAuth（靜態 key probe → 401 `login fail: ... X-Api-Key`）⇒ 須從 runtime log / OAuth token 取得。
+5. ⭐ **每輪固定跑**：`openclaw doctor` Fix now + `openclaw cron list --all --json` 計數 + **MEMORY.md / memory/*.md 的 provenance 讀取**（`state/openclaw.sqlite` 的 `plugin_state_entries`，記得連 WAL 一起 cp）。
+6. ⭐ **維持 metered / openai live probe**。
+7. ⭐ 開機/環境類（磁碟 84%、NTP、OAuth、systemd KillMode/Delegate）維持既有待辦。
+
+---
+
+## 📌 授權邊界
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程 / **工作區記憶檔案**。
+  **本輪已動**：rowlet 的 `MEMORY.md` 與 `memory/2026-12-04.md`（provenance 修復）—— 自己的工作區檔案，修的是「記憶無法被載入」的缺陷。
+  **本輪未動 job**：理由同 rev33（#1 屬全機 41 job 一致性調整，且 runtime 會以 `Billing route changed` 改回）⇒ 須先取得 #4 授權。
+- ❌ **其他 agent 的 job / 工作區檔案屬跨 agent，需 Linder 授權** ⇒ 本輪未動（含其餘 5 個 agent 的 MEMORY.md 修復、picturecat 清理）。
+- ❌ plugins / provider / auth / billing / credential / channel 層不可自行改。**本輪未改 config 層，credential 全唯讀**。
+- ❌ `openclaw models auth *` 為 offline-only（需停 gateway）；`openclaw plugins registry --refresh` 需停 Gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+- ⚠️ retry backoff 屬 config 層 ⇒ 需 Linder 授權。

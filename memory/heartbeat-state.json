@@ -5,15 +5,17 @@
     "calendar": null,
     "weather": null,
     "transcription_monitor": 1794982823,
-    "heartbeat_rowlet": 1796368677,
+    "heartbeat_rowlet": 1796375971,
     "error_class_window": {
       "start": "2026-12-04T08:27",
-      "end": "2026-12-04T15:13",
+      "end": "2026-12-04T17:20",
       "errors": 0,
-      "classes_checked": 8,
-      "note": "post-fix window 6h46m: job_timeout=0 (last 08:26:00), model_not_found=0 (last 07:52)",
-      "last_job_timeout": "2026-12-04T08:26:00",
-      "last_model_not_found": "2026-12-04T07:52:04"
+      "classes_checked": 9,
+      "note": "rev23: taxonomy FIXED - use providerRuntimeFailureKind, not providerErrorType (176/375 errors had providerErrorType=None and were silently dropped by rev19-22)",
+      "last_job_timeout": "2026-12-04T01:18:32",
+      "last_model_not_found": "2026-12-04T07:52:04",
+      "last_rate_limit_2056": "2026-12-04T08:11:59",
+      "last_overloaded_C": "2026-12-04T17:03:57"
     },
     "minimax_429": {
       "taxonomy_rev19": {
@@ -169,5 +171,73 @@
     "ChatGPT-OAuth re-login - Linder",
     "timesyncd NTP egress unstable - root"
   ],
-  "config_changes_this_run": "none (read-only, credentials read-only)"
+  "config_changes_this_run": "none (read-only, credentials read-only)",
+  "rev23": {
+    "taxonomy": {
+      "A": {
+        "type": "rate_limit_error",
+        "fp": "0a5f987247c6",
+        "count": 109,
+        "meaning": "upstream quota 2056 Token Plan",
+        "last": "2026-12-04T08:07:19"
+      },
+      "B": {
+        "type": "rate_limit_error",
+        "fp": "53406339ae74",
+        "count": 55,
+        "meaning": "upstream quota 2056",
+        "last": "2026-12-04T08:11:59"
+      },
+      "C": {
+        "type": "overloaded_error",
+        "fp": "dcd0a94215c9",
+        "count": 35,
+        "model": "MiniMax-M3 35/35",
+        "window": ":01-03/:31-33 35/35",
+        "meaning": "upstream concurrency protection (NOT quota)"
+      },
+      "D": {
+        "kind": "timeout",
+        "count": 105,
+        "range": "00:01-01:18",
+        "meaning": "local/network timeouts - resolved by 10-dns-ipv4first.conf drop-in",
+        "last": "2026-12-04T01:18:32"
+      },
+      "E": {
+        "kind": "dns",
+        "count": 35,
+        "range": "00-01",
+        "meaning": "DNS resolution failures",
+        "last": "2026-12-04T01:18:32"
+      },
+      "F": {
+        "kind": "unclassified/upstream_html",
+        "count": 36,
+        "range": "00-08"
+      }
+    },
+    "discriminator": {
+      "name": "gap[3,5) AND conc>=2",
+      "gap_definition": "minutes since last cron job FINISH",
+      "P_high": "37.2% (16 C / 43 min)",
+      "P_base": "3.4% (35 C / 1039 min)",
+      "interaction_ratio": "1.91x (super-additive)",
+      "combined_LOO_LIFT": "18.25x",
+      "gap_alone": "LIFT 7.38x (z=6.92, LOO min 7.04)",
+      "conc_alone": "LIFT 9.45x",
+      "not_gap_start": "93 min sample, 0 C (fails)",
+      "not_gap_any": "72 min sample, 0 C (fails)"
+    },
+    "cleared_items": [
+      "TimeoutStopSec=330 -> already set via drop-in 20-drain-timeout.conf (03:09)",
+      "TimeoutStart/Abort=5s -> misread; actual 30s/330s/330s",
+      "minimax/MiniMax-M2.7-highspeed -> already registered in providers[].models[]"
+    ],
+    "open_for_linder": [
+      "P1 offset long-stream jobs away from upstream recovery window (gap 3-5min)",
+      "P2 whole-machine stagger governance for :00/:30 families",
+      "P3 recharge MiniMax + restore openai (fallback count = 0)",
+      "P4 ChatGPT-OAuth re-login / timesyncd NTP"
+    ]
+  }
 }

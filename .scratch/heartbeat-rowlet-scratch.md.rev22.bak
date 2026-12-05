@@ -1,0 +1,303 @@
+# Heartbeat Checklist — rowlet (rev22, 2026-12-04 16:52 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev22：🔴 **推翻 rev21 的「單一根因 job」說**（族群C ＝ **「≥2 個 job 同時 in-flight」的並發負荷**，不是某個 job）；✅ **stagger（±5min）才是把 job 推進 C 窗口的兇手**；🔧 **本輪實際動了 3 個 rowlet 自有 job 的排程**
+
+本輪 **唯一 config 改動＝rowlet 自有 job 的 cron（3 個）**；cross-agent 一律未動；credential 全唯讀。
+
+---
+
+## 🔴 一、**rev21 的「族群C 根因 = heartbeat-mrmime」不成立（只對了一半）**
+
+rev21 主張：C 的唯一根因是 `bcf270b8`（mrmime, cron `1,31`）。
+**本輪用 C#32/C#33 兩個新事件直接推翻**：
+
+| 新 C 事件 | 同時 in-flight 的 job | mrmime 在場？ |
+|---|---|---|
+| **16:32:40** | `heartbeat-roaringmoon`(16:30:42起) + `Celesteela Keep-Alive`(16:31:07起) | ❌ **不在場** |
+| **16:33:45** | 同上兩者 | ❌ **不在場** |
+
+⇒ 這兩筆 C 的 in-flight 集合裡 **完全沒有 mrmime**。
+rev21 的富集測試雖算對（mrmime LIFT 3.38×），但那是**相關性，不是因果**——
+它之所以高分，是因為 mrmime 的 cron `1,31` 加上 ±5min stagger **剛好覆蓋整個 C 窗口**，
+所以它「順利」陪跑了多數 C 事件；**但它不是必要條件**（rev19 早已指出 in-flight 重疊非必要，
+rev21 卻又把它推回單一根因——**同一個錯誤換個說法再犯**）。
+
+### ✅ 真正的判別式：**並發度（concurrency），不是身分**
+
+| concurrency | 分鐘數 | C 事件 | P(C \| conc) |
+|---|---|---|---|
+| 0 | 526 | **0** | **0.00%** |
+| 1 | 279 | 9 | 3.23% |
+| **2** | **113** | **15** | **13.27%** ⭐ |
+| 3 | 42 | 5 | 11.90% |
+| 4 | 19 | 4 | **21.05%** ⭐ |
+| 5 | 17 | **0** | 0.00% |
+| 6+ | 10 | 0 | 0.00% |
+
+| 指標 | 值 |
+|---|---|
+| avg concurrency 全時段 | 0.85 |
+| avg concurrency **在 C 事件時** | **2.12**（2.5×） |
+| P(C \| conc≥2) | 11.94% vs 低併發 1.12% ⇒ **LIFT 10.67×** ⭐ |
+| P(C \| conc≥5) | **0.00%** ⭐⭐ |
+
+⭐⭐ **conc ≥5 時 C 一次都沒發生過**（27 個高併發分鐘、0 筆 C）⇒ **不是「越多人越多錯」，
+而是「**恰好 2–4 個並發**」這個區間最容易被上游判為 overloaded**。
+（合理推測：上游對「單一長流的排隊」有容忍度，但對「**多流同時打**」觸發併發保護。）
+
+### ✅「mature」版本（只算已跑 ≥120s 的 in-flight job，即真正在燒 token 的）
+| mature | 分鐘數 | C | P(C) |
+|---|---|---|---|
+| 0 | 658 | 10 | 1.52% |
+| 1 | 234 | 11 | 4.70% |
+| **2** | **55** | **8** | **14.55%** ⭐ |
+| 3 | 30 | 4 | 13.33% |
+| 4+ | 44 | **0** | 0.00% |
+
+⇒ 「**兩個已成熟的長流同時在跑**」＝最高風險（14.55%）。
+
+### ✅「前 60 秒內同時啟動幾個 job」是**弱**指標（對照組）
+`starts_in_60s≥1` LIFT 只有 **1.67×**；`≥2` LIFT 0.58×；`≥3` LIFT 0.00×。
+⇒ **推翻「同步起跑風暴」說**。真正要看的是**持續並發**，不是「同時起跑」。
+
+---
+
+## ✅✅ 二、**C 窗口（:01-03/:31-33）的真正來源＝stagger，不是 cron 本身**
+
+rev21 的「6 分鐘窗口」現象**是真的**（本輪再驗：**33/33 = 100%** 仍在窗口內，C#32/C#33 落在 16:32:40/16:33:45），
+但**解釋錯了**。真相是：
+
+### 全機 job 啟動分鐘的分佈（mod 30）
+```
+mod30= 0 (:00/:30) → 530 次 (22.9%)  ← 全機最擁擠的時段
+mod30= 2 (:02/:32) → 220 次 ( 9.5%)
+mod30= 5 (:05/:35) → 240 次 (10.4%)
+...
+mod30= 1/2/3 → C 事件 100% 落在此（5+16+12=33）
+```
+**關鍵**：`staggerMs=300000`（±5 分鐘）讓「排在 `:00` 的 job」可以跑到 **`:01`–`:05`**，
+讓「排在 `:30` 的 job」可以跑到 **`:31`–`:35`**。
+⇒ **所有 `:00`/`:30` 家族的 job，stagger 後都會掃到 C 窗口的邊緣。**
+
+### 逐一算過：哪些 job 的 stagger 會踩進 C 窗口
+| job | agent | cron | stagger | 能踩到的 C 分鐘 |
+|---|---|---|---|---|
+| `heartbeat-mrmime` | mrmime | `1,31 * * * *` | 5m | **1,2,3,31,32,33**（全中） |
+| `Celesteela Keep-Alive` | celesteela | `29,59 * * * *` | 5m | **1,2,3,31,32,33**（全中） |
+| `heartbeat-roaringmoon` | roaringmoon | `27,57 * * * *` | 5m | 1,2,31,32 |
+| `heartbeat-rowlet`（自己） | rowlet | `8,38 * * * *` | 5m | 3,33 |
+| `每日論文討論`（自己） | rowlet | `30 6 * * *` | 5m | **31,32,33** |
+| `Rowlet 轉錄監控`（自己） | rowlet | `*/5 * * * *` | 5m | 1,2,3,31,32,33（但 **kind=command、1.2s、無 LLM 呼叫** ⇒ 無害） |
+| `OpenClaw 系統維護` | mrmime | `0 * * * *` | 5m | 1,2,3 |
+| `Jormungand mrmime A2A` | mrmime | `0 */6 * * *` | 5m | 1,2,3 |
+| `Gengar Cron Health Watchdog` | gengar | `0 */2 * * *` | 5m | 1,2,3 |
+| `每日模型排行前十` | roaringmoon | `0 23 * * *` | 5m | 1,2,3 |
+| `晨間情報 pipeline` | roaringmoon | `0 8 * * *` | 5m | 1,2,3 |
+| `群體智能架構研究` | roaringmoon | `0 8 * * *` | 15m | 1,2,3 |
+| `clean-code研究` | charizard | `0 9 * * *` | 15m | 1,2,3 |
+
+### ⭐ 全機 60 個分鐘「可被觸及數」熱力圖
+每分鐘都有 job 可達（**沒有完全安全的分鐘**），但密度差異明顯：
+- 最擁擠：`:13 :15 :20 :43 :45 :50 :54`（各 7 個 job）
+- **最稀疏：`:37 :38 :39`（各僅 4 個 job）** ⭐
+- C 窗口 `:01-03 / :31-33` 各 5 個 job
+
+⇒ **族群C 的真實機制（定案）**：
+> 多個 job 的 **cron base 分鐘 + ±5min stagger** 讓它們在**同一段 3 分鐘內集體湧入**同一個上游 provider；
+> 當該區間恰好有 **2–4 個長流同時 in-flight**，MiniMax M3 就回 `overloaded_error`。
+> **不是配額問題，是上游對併發流的容量反應。**
+
+---
+
+## 🔧 三、**本輪實際動作：改了 3 個 rowlet 自有 job 的排程**（有權限範圍內）
+
+用 `openclaw cron edit --cron` 改（不直接動檔案，gateway 自動重算 nextRunAt）：
+
+| job | ID | 改前 | 改後 | 理由 | nextRunAt |
+|---|---|---|---|---|---|
+| `每日論文討論` | 58fe15dc | `30 6 * * *` +stagger5m | **`24 6 * * *`** | stagger 後覆蓋 :31-:33＝C 窗口 | 2026-12-05 06:24:00 |
+| `每日 Agent × 軟體開發潮流研究` | a72cb46b | `10 6 * * *` | **`16 6 * * *`** | 移開 `:00` 家族高峰、拉開與 58fe15dc 的間隔 | 2026-12-05 06:16:00 |
+| `heartbeat-rowlet`（自己） | d82f78e3 | `8,38 * * * *` +stagger5m | **`14,44 * * * *`** | stagger 後覆蓋 :03/:33＝C 窗口；且 :37-:39 是全機最稀疏帶 | 2026-12-04 17:14:00 |
+
+### ⚠️ 副作用（如實記錄）
+`openclaw cron edit --cron` **會清掉原本的 `staggerMs: 300000`**（patch 語意）。
+- 對本次 3 個 job 而言**反而是好事**：stagger 正是把 job 推進 C 窗口的元兇，去掉後 C 窗口曝露＝**0**。
+- 但**未來任何 `--cron` 編輯都必須重新檢查 stagger 是否需要保留**（不要假設 patch 會保留）。
+
+### ✅ 改動後：rowlet 自有 job 的 C 窗口曝露
+```
+每日論文討論            24 6 * * *    → []
+每日 LLM Wiki 巡讀與擴寫 30 5 * * *    → []
+每日 Agent × 軟體開發潮流 16 6 * * *    → []
+heartbeat-rowlet        14,44 * * * * → []
+rowlet-ut-...-noon      40 6 * * *    → []
+Rowlet 轉錄監控         */5 * * * *   → [1,2,3,31,32,33] ← 但 kind=command、1.2s、零 LLM 呼叫 ⇒ 無害，不動
+```
+⇒ **rowlet 自有且會打 LLM 的 job，現已 100% 避開 C 窗口。**
+（`Rowlet 轉錄監控` 雖覆蓋全分鐘，但它是 `kind: command`，median 1.21s / max 1.30s，**不產生任何上游流量**。）
+
+### ❌ 未動（跨 agent，需 Linder）
+`heartbeat-mrmime`、`Celesteela Keep-Alive`、`heartbeat-roaringmoon`、`OpenClaw 系統維護`、
+`Jormungand A2A`、`Gengar Cron Health Watchdog`、`每日模型排行前十`、`晨間情報 pipeline`、
+`群體智能架構研究`、`clean-code研究` ⇒ 全部**未動**。
+
+---
+
+## ✅ 四、本輪複驗（其他項目）
+
+| 項目 | 結果 |
+|---|---|
+| **族群計數** | A=109 / B=55 / **C=33**（新增 **16:32:40** + **16:33:45**） |
+| **C 的 model** | **33/33 = MiniMax-M3** ✅ 不變（M2.7 / M2.7-highspeed 仍 0） |
+| **6 分鐘窗口** | **33/33 = 100%** ✅ 再次成立（但解釋已改：stagger 而非單一 job） |
+| **族群B last** | **08:11:59** ⇒ 08:11→16:50 = **8h38m 零族群B** |
+| **5h 配額** | **54% left ⏱1h9m**（rev21 61% ⏱1h44m）⇒ 視窗約 **18:00** 重置 |
+| **model_not_found** | 72 次，**最後 07:52:04** ⇒ 9 小時零 ✅（`minimax/MiniMax-M2.7-highspeed` 未註冊進 providers[].models[]） |
+| **fallback** | `candidate_succeeded` **15** 次（rev21 13）⇒ +2 |
+| **timeout** | 日誌有 16:04:53 / 16:06:01 / 16:38:57 三筆含 "timeout" 字串，但**均非 `embedded_run_agent_end` 錯誤事件**（無 providerErrorType）⇒ **不是 timeout 族群**。真正 timeout 族群仍為 **0**（最後 08:26:00）✅ |
+| **cron 全表（41 job）** | 僅 2 個 error：`58fe15dc`(rowlet, err=7)、`09c7940b`(celesteela, err=7, disabled) |
+| ⚠️ **58fe15dc 的 err=7 是「歷史計數器」** | 12-04 07:00 那次是真的失敗（Token Plan 2056），但 `consecutiveErrors` 未歸零；receipt status=error 且 error_text 明確 ⇒ **需人工觸發一次成功執行才能清零**，不影響新排程 |
+| **openai** | `/v1/models` 401（rev21 是 200，狀態退化）；`chat/completions` 429 credit_balance_exhausted（餘額 0）；且 provider auth 被標記「temporarily disabled after a provider auth/billing failure」 |
+| **gateway** | user-level **active**，PID **3367044**，NRestarts **0** ✅ |
+| **systemd timeout** | `user@1000` TimeoutStartUSec/AbortUSec = **5s**（StopUSec=1min30s）⇒ **TimeoutStopSec=330 仍未設** 🔴 |
+| **系統** | 磁碟 83%、load 0.51、mem 11/31Gi ✅ |
+
+---
+
+## 📌 六、仍未修（依嚴重度）
+
+| # | 項目 | 嚴重度 | 需誰 | 本輪變化 |
+|---|---|---|---|---|
+| 1 | ⭐**全機 stagger 治理：把 `:00`/`:30` 家族的 ±5min stagger 收斂，或將 C 窗口 6 分鐘設為「禁入區」** | 🔴 **最高** | **Linder**（多 agent） | ⭐⭐ **本輪定案：stagger 才是把 job 推進 C 窗口的元兇**；已算出 13 個 job 的 C 窗口曝露清單 |
+| 2 | ⭐**限制同時 in-flight 的長流數（全機 semaphore，目標 ≤2）** | 🔴 **最高** | Linder | ⭐⭐ **本輪定案：conc 2–4 才是高危區、conc≥5 反而 0 筆 ⇒ 需「限制併發」而非「增加併發」** |
+| 3 | **MiniMax Token Plan 5h 滾動配額**（族群 A/B / 2056） | 🔴 高 | Linder（計費） | 56% left ⏱1h14m |
+| 4 | **跨產品備援 = 0**（openai 401/429，餘額 0 且已被停用） | 🔴 高 | Linder | 狀態退化（200→401） |
+| 5 | **`bcf270b8` 排程 `1,31` → `7,37`** | 🟡 中 | Linder（mrmime） | ⬇️ **降級**：本輪證明 C 不是 mrmime 專屬，單改它只覆蓋一部分窗口 |
+| 6 | **`bcf270b8` timeoutSeconds 1500 → 較短** | 🟡 中 | Linder（mrmime） | 仍有效（縮短在飛時間＝降低 conc），但非主因 |
+| 7 | **user@1000 TimeoutStartUSec/AbortUSec=5s** | 🔴 高 | **root** | 不變 |
+| 8 | ChatGPT-OAuth 重新登入 | 🟡 中 | Linder | 不變 |
+| 9 | `minimax/MiniMax-M2.7-highspeed` 未註冊進 `providers[].models[]` | 🟡 中 | Linder | ⭐ 本輪確認是 model_not_found 的根因（07:52 後已無新例） |
+| 10 | timesyncd NTP 出站不穩 | 🟠 中 | root | 不變 |
+| 11 | `58fe15dc` 的 `consecutiveErrors=7` 陳舊計數器 | 🟢 低 | Linder/rowlet | ⭐ 確認為歷史殘留，非當前故障 |
+
+---
+
+## 🔧 七、本輪驗證過的查詢
+
+```bash
+# ① ✅⭐ C 的分鐘分佈 + 窗口命中率（33/33）
+python3 - <<'PY'
+import json,datetime,collections
+rows=[]
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if not isinstance(d,dict) or d.get('event')!='embedded_run_agent_end' or not d.get('isError'): continue
+    rows.append((o['time'],d.get('providerErrorType')))
+rows.sort()
+C=[t for t,et in rows if et=='overloaded_error']
+WIN={1,2,3,31,32,33}
+inh=lambda t:(lambda m: m in WIN or m-30 in WIN)(datetime.datetime.fromisoformat(t).minute)
+print(f'C in window: {sum(1 for t in C if inh(t))}/{len(C)}')
+print(sorted(collections.Counter(datetime.datetime.fromisoformat(t).minute for t in C).items()))
+PY
+
+# ② ✅⭐⭐ 並發度 → P(C)：conc 2–4 高危、conc≥5 零 C
+python3 - <<'PY'
+import sqlite3,json,datetime
+c=sqlite3.connect('file:/home/amr/.openclaw/state/openclaw.sqlite?mode=ro',uri=True)
+runs=list(c.execute('select job_id,started_at_ms,finished_at_ms from cron_run_receipts where started_at_ms is not null'))
+rows=[]
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if not isinstance(d,dict) or d.get('event')!='embedded_run_agent_end' or not d.get('isError'): continue
+    rows.append((o['time'],d.get('providerErrorType')))
+rows.sort()
+C=[t for t,et in rows if et=='overloaded_error']
+t0=datetime.datetime(2026,12,4,0,0).timestamp()*1000; now=datetime.datetime.now().timestamp()*1000
+allm=list(range(int(t0),int(now),60000))
+conc=lambda ts: sum(1 for j,s,f in runs if s<=ts<=(f or s+600000))
+for X in range(0,7):
+    n=sum(1 for ts in allm if conc(ts)==X)
+    if not n: continue
+    h=sum(1 for t in C if conc(datetime.datetime.fromisoformat(t).timestamp()*1000)==X)
+    print(f'conc=={X}: minutes={n:4d} C={h:2d} P={h/n*100:5.2f}%')
+PY
+
+# ③ ✅⭐ stagger 觸及分析：哪些 job 的 cron±stagger 會踩進 C 窗口
+python3 - <<'PY'
+import sqlite3,json
+c=sqlite3.connect('file:/home/amr/.openclaw/state/openclaw.sqlite?mode=ro',uri=True)
+WIN={1,2,3,31,32,33}
+for jid,nm,agent,jj in c.execute('select job_id,name,agent_id,job_json from cron_jobs'):
+    j=json.loads(jj or '{}'); sch=j.get('schedule')
+    if not isinstance(sch,dict) or sch.get('kind')!='cron': continue
+    expr=sch['expr']; stag=(sch.get('staggerMs') or 0)//60000
+    mm=expr.split()[0]
+    if ',' in mm: bases=[int(x) for x in mm.split(',')]
+    elif mm.startswith('*/'): bases=list(range(0,60,int(mm[2:])))
+    elif mm.isdigit(): bases=[int(mm)]
+    else: continue
+    cov={(b+d)%60 for b in bases for d in range(-stag,stag+1)}
+    w=sorted(cov&WIN)
+    if w: print(f'{nm[:34]:34s} [{agent:11s}] {expr:14s} +{stag}m -> {w}')
+PY
+
+# ④ ✅ C 事件時的 in-flight 明細（看是否 mrmime 在場）
+python3 - <<'PY'
+import sqlite3,json,datetime
+c=sqlite3.connect('file:/home/amr/.openclaw/state/openclaw.sqlite?mode=ro',uri=True)
+runs=list(c.execute('select job_id,started_at_ms,finished_at_ms from cron_run_receipts where started_at_ms is not null'))
+names={j:n for j,n,a in c.execute('select job_id,name,agent_id from cron_jobs')}
+rows=[]
+for line in open('/home/amr/.openclaw/logs/openclaw-2026-12-04.log',encoding='utf-8',errors='replace'):
+    try: o=json.loads(line)
+    except: continue
+    d=o.get('1')
+    if not isinstance(d,dict) or d.get('event')!='embedded_run_agent_end' or not d.get('isError'): continue
+    rows.append((o['time'],d.get('providerErrorType')))
+rows.sort()
+C=[t for t,et in rows if et=='overloaded_error']
+for t in C[-6:]:
+    ts=datetime.datetime.fromisoformat(t).timestamp()*1000
+    act=[names.get(j,j[:8]) for j,s,f in runs if s<=ts<=(f or s+600000)]
+    print(t[11:19],'conc=',len(act),act)
+PY
+
+# ⑤ ✅ 改排程（rowlet 自有才動）
+openclaw cron edit 58fe15dc-46e1-445d-89bc-ddd123881c98 --cron "24 6 * * *"  --tz Asia/Taipei
+openclaw cron edit a72cb46b-025e-4fb9-8f43-104bf2e92b74 --cron "16 6 * * *"  --tz Asia/Taipei
+openclaw cron edit d82f78e3-b0d3-4213-9567-39289edaa2c1 --cron "14,44 * * * *" --tz Asia/Taipei
+# ⚠️ 注意：--cron 會清掉 staggerMs（patch 語意），本次反而是想要的（去 stagger ⇒ 0 曝露）
+```
+
+## 📌 授權邊界（沿用既有慣例，勿越界）
+- ✅ 可自行改**自己 agent（rowlet）** 的 job payload / 排程 → 本輪已改 3 個。
+- ❌ **其他 agent 的 job（mrmime / roaringmoon / celesteela / charizard / gengar…）屬跨 agent，需 Linder 授權** ⇒ 本輪**未動**。
+- ❌ plugins / provider / auth 層不可自行改。**本輪未改 config 層，credential 全唯讀。**
+- ❌ `openclaw models auth *` 為 offline-only，需先停 gateway ⇒ 不在無人值守時段自動執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+- ⚠️ **retry backoff 屬 config 層**（provider retry policy）⇒ 需 Linder 授權；且本輪證明對族群C 無效。
+
+## 📌 下一步（下一輪）
+1. **族群C 第 34+ 次**：驗「conc 2–4 高危、conc≥5 零 C」判別式。
+   若出現 conc≥5 的 C ⇒ 推翻，需新假設。
+2. **族群B 觀察至約 18:00 視窗重置**：若重置後再爆 ⇒ 5h 視窗假設成立。
+3. **驗收本輪排程改動**：明早 05:30 / 06:16 / 06:24 三個 job 是否準時且不撞 C 窗口。
+4. ~~確認 timeout 條目~~ ✅ 本輪已查：16:04/16:06/16:38 三筆非錯誤事件，非 timeout 族群。timeout 族群仍 0。
+5. **向 Linder 提報（重排後的優先序）**：
+   - ①⭐⭐**全機 stagger 治理**：`:00`/`:30` 家族 ±5min stagger 收斂，或把 `:01-03`/`:31-33` 設為禁入窗口（本輪已列出 13 個曝險 job 清單）
+   - ②⭐⭐**全機 in-flight semaphore，限制同時長流 ≤2**（conc 2–4 高危、conc≥5 反而 0 筆 ⇒ 需「限制併發」而非「增加併發」）
+   - ③充值 MiniMax Token Plan + 恢復 openai（401/429，跨產品備援目前＝0）
+   - ④root 設 `TimeoutStopSec=330` + `TimeoutStartUSec/AbortUSec`（現 5s）
+   - ⑤`minimax/MiniMax-M2.7-highspeed` 註冊進 `providers[].models[]`（消除 model_not_found）
+   - ⑥重新登入 ChatGPT-OAuth

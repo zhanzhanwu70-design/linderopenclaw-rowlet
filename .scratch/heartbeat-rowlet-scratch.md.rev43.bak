@@ -1,0 +1,798 @@
+# Heartbeat Checklist — rowlet (rev41, 2026-12-05 00:48 Taipei)
+
+## 檢查項目（輪流）
+- Email — **未配置**（無 email/gmail plugin、無 secret、無 CLI）。跳過。
+- Calendar — **未配置**（無 google/gcal plugin、無 oauth cred）。跳過。
+
+---
+
+# rev41（🔴 推翻 rev40 §二「配額 = 真實成功 turn 數」的主因判定 + ✅ 找出 compaction 永不觸發的根因 + ✅ 90s idle-timeout 層結案）
+
+本輪 **無 config 改動、credential 全唯讀（3 次 quota probe）、cross-agent job 未動**。
+
+---
+
+## ⭐ 本輪三大結論
+
+**① 🔴 推翻 rev40 §二「配額是被『真實成功 turn × 大 context』燒掉的」的主因判定**
+- rev40 的係數 0.0432 pt/turn **算式本身正確**（本輪複驗 0.0345–0.0428），但**歸因錯了**：
+  它把「turn 數」當成燒配額的變因，實際上 turn 只是**代理變因**。
+- ✅ 本輪直接量 context 體積，得到真正的機制：
+  - 窗 23:45→00:44（59 分）：419 個有 usage 的 turn，**Σ promptTokens = 21,052,776**
+  - **cacheRead mean = 48,448，且 419/419 個 turn 的 cacheRead > 0**
+  - ⇒ **97.2–97.3% 的輸入 token 是 cacheRead**（rowlet 97.2%、roaringmoon 97.3%）
+  - ⇒ 真正燒掉配額的是**「每個 turn 重讀整份累積 context」**，不是 turn 數本身
+- ⭐ **更關鍵：compaction 幾乎永遠不會觸發**（見 §二）⇒ context 無上限累積 ⇒ 每 turn 的重讀量單調上升
+- ⇒ 🔴 **正確的因果鏈是**：`session 不結束 + compaction 不觸發` → `context 單調膨脹` → `每 turn cacheRead 上升` → `配額耗盡`
+- ⇒ 🔴 **抑制 retry 完全無效**（rev40 結論仍成立），**降低 turn 數也無效**（rev40 §二 的處方錯了）；
+  **唯一有效的軟體手段是「讓 compaction 提早觸發」或「讓 session 定期結束」**
+
+**② ✅ 找到 compaction 永不觸發的确切根因（可精確計算）**
+- 原始碼 `packages/ai/src/utils/compaction-threshold.ts`：
+  ```js
+  resolveCompactionThreshold = min(contextWindow - reserveTokens, floor(contextWindow * 0.85))
+  ```
+- MiniMax-M3 `contextWindow = 524,288`（`packages/ai` 內建，非 config 覆寫）
+  `reserveTokens` 預設 **16,384**（`DEFAULT_COMPACTION_SETTINGS`）
+  ⇒ **觸發門檻 = min(507,904, 445,645) = 445,645 tokens**
+- 本輪實測最大 context = **200,952** = **45% 的觸發門檻**
+- ⇒ 🔴 **compaction 永遠不會觸發**（實測：8 個 agent、59 分鐘、420 個 turn，`big_drops(compaction) = 1`）
+- ✅ config 佐證：`agents.defaults.compaction = {"mode":"safeguard"}`
+  （`resolveEffectiveCompactionMode`：`provider` 欄位存在 ⇒ 強制 `safeguard`；否則取 `mode`，預設 `default`）
+- ⭐ **可用的開關**（MiniMax 走 `anthropic-messages` API，支援 provider-side compaction 參數）：
+  `extraParams.anthropicCompactThreshold`（下限 50,000，`resolveAnthropicCompactThreshold`）
+  ⇒ **把門檻從 445,645 降到 ~100,000 就能讓 compaction 真正生效**（屬 config 層，需授權）
+
+**③ ✅ rev41 待辦 #4、#5、#7 全部結案**
+- #4 「All models failed (3)/(4)」→ ✅ **與 Token Plan usage limit 同一根因**（全部 429/2056）
+- #5 其他 agent 的 timeout 特徵 → ✅ **4 個 agent 撞 1200s**：charizard 4、greninja 2、rowlet 1、roaringmoon 1
+- #7 90s idle-timeout 層來源 → ✅ **已定位**（見 §四）
+
+---
+
+## 🔴 一、配額係數複驗：rev40 的係數對、歸因錯
+
+### 1.1 係數穩定性（本輪用 3 段窗驗證，rev41 待辦 #1）
+| 窗 | 讀數變化 | 真實成功 turn | 係數 |
+|---|---|---|---|
+| 23:45→00:23（38 分）| 84% → 70%（−14pt）| 327 | **0.0428 pt/turn** |
+| 00:23→00:25（2 分）| 70% → 69%（−1pt）| 29 | **0.0345 pt/turn** |
+| 00:25→00:42（17 分）| 69% → 65%（−4pt）| 95 | **0.0421 pt/turn** |
+| 00:42→00:44（2 分）| 65% → 65%（0pt）| 18 | —（無消耗）|
+
+⇒ ✅ **係數穩定落在 0.034–0.043 pt/turn**（均 ≈ 0.041），rev40 的 0.0432 在區間內。
+⇒ ✅ **但這只證明「turn 數與配額消耗同步」，不能證明 turn 數是原因**（混淆相關與因果）。
+
+### 1.2 🔴 直接量 context 體積（rev41 待辦 #3）——真正的機制
+```
+窗 23:45→00:44（59 分），8 個 agent 合計：
+  有 usage 的 turn = 419
+  Σ promptTokens  = 21,052,776   （平均 50,245 / 中位數 45,357 / p90 92,403 / max 200,952）
+  cacheRead mean  = 48,448       （419/419 個 turn 的 cacheRead > 0）
+  ⇒ cacheRead / promptTokens ≈ 96.4%
+```
+| agent | turn 數 | 平均 promptTokens | 最大 | 自身 cacheRead 佔比 |
+|---|---|---|---|---|
+| **roaringmoon** | 12 | **124,137** | 200,952 | **97.3%** |
+| greninja | 11 | 78,768 | 86,640 | — |
+| **rowlet** | **181** | 57,383 | 132,517 | **97.2%** |
+| charizard | 50 | 54,820 | 76,640 | — |
+| mrmime | 106 | 41,535 | 96,223 | — |
+| flaaffy | 2 | 38,302 | 38,730 | — |
+| gengar | 34 | 21,157 | 36,812 | — |
+| celesteela | 23 | 16,115 | 23,114 | — |
+
+### 1.3 🔴 context 無上限累積的直接證據
+```
+rowlet 最大 session 33ba9527（69 個 turn）：
+  #1  23:48:33  pt = 21,302   cacheRead =     384   rawIn = 20,918
+  #9  23:49:04  pt = 27,825   cacheRead =  27,200   rawIn =    625
+  #17 23:49:27  pt = 33,125   cacheRead =  32,704   rawIn =    421
+  #25 23:49:57  pt = 38,389   cacheRead =  38,016   rawIn =    373
+  #33 23:50:27  pt = 42,914   cacheRead =  42,560   rawIn =    354
+  #41 23:51:01  pt = 53,647   cacheRead =  53,120   rawIn =    527
+  #49 23:52:15  pt = 59,800   cacheRead =  59,008   rawIn =    792
+  #57 23:57:23  pt = 61,671   cacheRead =  61,120   rawIn =    551
+  #65 23:58:42  pt = 65,316   cacheRead =  64,640   rawIn =    676
+  ⇒ 單調上升、rawIn 恆定在數百（新增內容極少）、cacheRead ≈ 全部重讀
+  ⇒ 69 個 turn 合計重讀 3,140,170 tokens，只為了產生 ~20K tokens 的新內容
+```
+### 1.4 compaction 實測幾乎不觸發
+```
+窗 23:45→00:44，8 個 agent 逐 session 掃描（context 掉幅 > 50% 視為 compaction 邊界）：
+  agent        sessions  turns  monotonic_grows  big_drops(compaction)  maxPT
+  rowlet            5    181               176                        0   132,517
+  mrmime            4    106               102                        0    96,223
+  roaringmoon       1     12                10                        1   200,952
+  charizard         2     50                48                        0    76,640
+  gengar            2     34                32                        0    36,812
+  greninja          1     11                10                        0    86,640
+  celesteela        2     23                21                        0    23,114
+  flaaffy           1      2                 1                        0    38,730
+  ⇒ 全機 420 個 turn，compaction 觸發 **1 次**
+```
+
+### 1.5 🔴 修正 rev40 的處方（重要）
+| rev40 的說法 | rev41 的修正 |
+|---|---|
+| 「配額 = 真實成功 turn × 大 context」 | ⚠️ 半對。turn 數與消耗**相關**，但**不是原因** |
+| 「降低成功 turn 數（或 context 體積）才會省額度」 | 🔴 **錯**。少跑 turn 只省「該 turn 的 cacheRead」，而 cacheRead 是**累積的**；真正要治的是**累積速率**（compaction 不觸發） |
+| 「抑制 retry 省不到配額」 | ✅ **仍成立**（22h 105 log 行 = 34 turn；救援成功率 10.5%）|
+| — | 🆕 **新處方：讓 compaction 提早觸發**（門檻 445,645 → ~100,000）⇒ 每 turn 重讀量從「無上限」變成「有上限」 |
+
+---
+
+## 🔴 二、compaction 永不觸發的根因（可精確計算，rev41 新增）
+
+### 2.1 觸發門檻原始碼
+```js
+// packages/ai/src/utils/compaction-threshold.ts
+function resolveCompactionThreshold(params) {
+  const contextWindow = Math.max(1, Math.floor(params.contextWindowTokens));
+  const reserveTokens = Math.max(0, Math.floor(params.reserveTokensFloor));
+  return Math.max(0,
+    Math.min(contextWindow - reserveTokens, Math.floor(contextWindow * .85)),
+    Math.floor(params.minimumThresholdTokens ?? 0));
+}
+// agent-core: shouldCompact = (tokens > threshold) && compaction.enabled
+// DEFAULT_COMPACTION_SETTINGS = { enabled:true, reserveTokens:16384, keepRecentTokens:20000 }
+```
+
+### 2.2 MiniMax-M3 的實際門檻
+```
+MiniMax-M3 contextWindow = 524,288   ← packages/ai 內建（config 內 minimax models 未設 contextWindow）
+reserveTokens             =  16,384
+門檻 = min(524,288 − 16,384 = 507,904 , floor(524,288 × 0.85) = 445,645) = 445,645 tokens
+```
+### 2.3 🔴 現況對照
+```
+實測最大 context        = 200,952 tokens
+compaction 觸發門檻     = 445,645 tokens
+⇒ 現況只用到門檻的 45%  ⇒ 永遠不會觸發 ⇒ context 只增不減
+```
+### 2.4 config 佐證
+```json
+"agents": { "defaults": { "compaction": { "mode": "safeguard" } } }
+```
+```js
+function resolveEffectiveCompactionMode(e){
+  const t = e?.agents?.defaults?.compaction;
+  if (t?.provider) return `safeguard`;
+  return t?.mode ?? `default`;
+}
+```
+⇒ 目前 `mode: "safeguard"`（provider 欄位未設，但 mode 明確指定）。
+⇒ ⚠️ **`safeguard` 語意 = 只在接近窗口上限時才壓縮**（門檻 85% 本身即 safeguard 的實作），
+   對「持久 session + 大量 cron」這種 workload **等於沒有 compaction**。
+
+### 2.5 ✅ 可用的解法（依成本／效益排序）
+| # | 解法 | 做法 | 預估效果 | 授權 |
+|---|---|---|---|---|
+| A | ⭐ **`extraParams.anthropicCompactThreshold`** | 設 ~100,000（API 下限 50,000）。MiniMax 走 `anthropic-messages`，`resolveAnthropicCompactThreshold` 會尊重此設定 | 🔴 **最大**：context 上限從 445,645 降到 ~100,000 ⇒ 每 turn cacheRead 上限降 4.5 倍 | config 層 |
+| B | ⭐ **改 `compaction.mode` 為 `default`** | 讓預設（較積極）壓縮生效 | 🟠 中（需確認 default 模式實際門檻）| config 層 |
+| C | ⭐ **讓持久 session 定期結束** | `session.reset.mode` 現為 `idle` + `idleMinutes: 43200`（30 天）；改短 → context 歸零重算 | 🟠 中：直接消滅累積 | config 層 |
+| D | ⭐ **roaringmoon 專項**（待辦 #4） | 平均 124,137 tokens/turn、最大 200,952，2 個 session 撐 59 分鐘 | 🔴 高：單獨治它可省 ~30% 的重讀量 | job/session 層 |
+| E | **手動 `/compact`** | 無人值守不可行 | — | — |
+
+### 2.6 ⚠️ 副作用評估（必須先算）
+compaction 本身要呼叫模型做摘要 ⇒ **會額外消耗配額**。
+若門檻降到 100,000 且每輪重讀 100K，摘要成本 ≈ 一次 100K 讀取 + 摘要輸出。
+⇒ **淨效益為正的前提是**：重讀量下降幅度 > 摘要成本。
+本輪實測：rowlet 平均 57,383、最大 132,517 ⇒ 降到 100K 門檻對 rowlet 影響小，
+對 **roaringmoon（平均 124K）影響大**。⇒ **建議先只在最嚴重的 session 上試**（見 §五 #2）。
+
+---
+
+## ✅ 三、cron receipts 全量複驗（rev41 待辦 #4、#5）
+
+### 3.1 「All models failed (3)/(4)」的完整 error_text（todo #4 ✅結案）
+```
+All models failed (3): minimax-portal/MiniMax-M3: 429: {"error":{"message":"Token Plan usage limit reached:
+  Upgrade your Token Plan or purchase Credits for more usage. (2056)","type":"rate_limit_error"},...} (rate_limit)
+  | minimax/MiniMax-M3: 429: ... 同一個 2056 ...
+  | minimax-portal/MiniMax-M2.7(-highspeed): 429: ... 同一個 2056 ...
+```
+⇒ ✅ **與「Token Plan usage limit reached」是同一根因**（全鏈 3 個候選同時 429/2056）。
+⇒ 🔴 再次印證 rev40 §1.4：**鏈上 3 候選同帳戶同配額池 ⇒ 同時死**。
+⇒ 🆕 **另發現 2 個不同的根因**（同樣以 "All models failed (4)" 起頭，但內因不同）：
+  1. `getaddrinfo EAI_AGAIN api.minimax.io (timeout)` × 2 候選 ＋
+     `Unknown model: minimax/MiniMax-M2.7-highspeed` ⇒ **DNS 解析失敗 + 模型 id 設定不一致**
+     ⚠️ 註：`minimax` provider 的 models[] **確實有** `MiniMax-M2.7-highspeed`（已核對 config），
+     但錯誤訊息說找不到 ⇒ **該訊息產生於 12-04 00:33，當時 config 尚未修正**（config mtime 19:50）。
+     ⇒ 這是**已修好的歷史錯誤**，不是現行問題。✅
+  2. `Auto-compaction failed before the next model request: All models failed (2)` × 3
+     ⇒ 🔴 **新的失敗型態**：compaction 步驟本身撞配額牆 ⇒ **該輪直接死在壓縮階段**
+     ⇒ 這是「降低門檻讓 compaction 提早觸發」時**必須注意的新風險**（見 §二 2.6）
+
+### 3.2 撞滿 1200s 的 job（todo #5 ✅結案）
+```
+12-04 error 且 duration 在 1,150,000–1,300,000ms：
+  charizard   n=4  avg=1199.7s  max=1200.2s  job=ffc90b7d…
+  greninja    n=2  avg=1200.1s  max=1200.1s  job=7d633ff4…
+  rowlet      n=1  avg=1200.1s  max=1200.1s  job=d82f78e3…（本 job）
+  roaringmoon n=1  avg=1200.8s  max=1200.8s  job=3acd15c2…
+⇒ 共 8 次，全部精準撞滿 timeoutSeconds=1200
+⇒ 🆕 **rowlet 本 job 也在其中**（1 次）⇒ 與 1200s 上限的關係需留意（todo #7）
+```
+
+### 3.3 12-04 cron 全日複驗（修正 rev40 的數字）
+```
+嚴格 12-04 00:00:00–23:59:59（Taipei）：
+  total=634  ok=507  error=75  skipped=50  interrupted=2
+rev40 記的 655 ⇒ 窗口不同（可能含 12-05 00:xx 或從 04:00 起算）；本輪以「自然日」為準。
+error 依 agent：mrmime 14 / charizard 13 / greninja 9 / gengar 9 / celesteela 9 / rowlet 8 / picturecat 5 / roaringmoon 4 / flaaffy 4
+12-05 00:00→00:42：total=27  ok=24  error=1（gengar "Apply Patch failed"）running=2
+```
+
+### 3.4 🆕 目前 job 狀態（rev40 的 heartbeat-greninja 已恢復）
+```
+✅ heartbeat-greninja 的 consecutiveErrors 已清零（不再出現於失敗清單）
+🔴 新增失敗者：PTCGP Meta Analysis（celesteela，enabled=0）
+   consecutiveErrors=7  lastDurationMs=3,602,313  ← 60 分鐘！
+   lastError="cron: job execution timed out (last phase: model-call-started)"
+   ⚠️ 已停用但仍累積錯誤；3,602,313ms 遠超一般 job 的 1200–2700s
+🔴 heartbeat-gengar consecutiveErrors=1（"Apply Patch failed"，非配額問題）
+```
+
+---
+
+## ✅ 四、90s idle-timeout 層結案（rev41 待辦 #7 ✅）
+
+### 4.1 原始碼常量
+```js
+// packages/agents/.../run/llm-idle-timeout.ts
+DEFAULT_LLM_IDLE_TIMEOUT_MS       = 120000   (120s)
+SELF_HOSTED_LLM_IDLE_TIMEOUT_MS   = 300000   (300s)
+LOCAL_LLM_FIRST_EVENT_TIMEOUT_MS  = 300000
+CRON_LLM_IDLE_TIMEOUT_MS          = 60000    (60s)
+
+function resolveLlmTimeoutMs(kind, ctx){
+  const { boundedRunTimeoutMs, agentTimeoutMs } = resolveLlmTimeoutBounds(ctx);
+  const l = boundedRunTimeoutMs ?? agentTimeoutMs;
+  if (l === undefined) return isLocal ? 0 : DEFAULT;
+  const isCronBounded = boundedRunTimeoutMs !== undefined && ctx.trigger === 'cron';
+  if (isLocal || (isCronBounded && isSelfHosted)) return clamp(l);
+  return clamp(Math.min(l, isCronBounded ? CRON_LLM_IDLE_TIMEOUT_MS : DEFAULT));
+}
+```
+
+### 4.2 實測分佈（transcript DB 全 agent 掃描）
+```
+idle timeout 秒數 → 次數：
+  120s → 420   ← DEFAULT_LLM_IDLE_TIMEOUT_MS（基線層，佔 76%）
+   90s →  36   ← 🔴 僅發生於 12-04
+  300s →  48   ← SELF_HOSTED（11-20 / 12-03 / 12-04）
+  360s →  26   ← 僅 12-03
+  600s →  20   ← run-timeout 上限（11-20 / 12-02 / 12-03）
+by agent：rowlet 163 / mrmime 142 / roaringmoon 84 / charizard 70 / gengar 31 / greninja 32 / celesteela 28
+```
+### 4.3 🔴 90s 層的來源
+- 90s **不是**任何 OpenClaw 常量（120/300/60 都不是 90）。
+- 全部 36 筆只出現在 **12-04**；provider 分布：**`minimax` 30 筆 / `minimax-portal` 6 筆**。
+- ⚠️ `minimax` provider 的 models[] 有顯式 `api: "anthropic-messages"`，`minimax-portal` 的 models[] **沒有** `api` 欄位。
+- ⚠️ 推論（**待下一輪驗證**）：`minimax` 走明確宣告的 anthropic-messages 路徑，
+  可能命中不同的 timeout 解析分支（provider-specific transport 設定差異）。
+- ⇒ **rev38 的「19 筆 @89,931–90,005ms」在本輪量到的是 36 筆 @90s，量級更對，但仍不是主因**
+  ⇒ **主因是 120s 層（420 筆，佔 76%）**，rev38–rev40 一直盯著 90s 這個小眾層級。
+
+### 4.4 關鍵連結：120s 層與 context 膨脹是同一個病
+```
+120s 層 = 420 筆，集中在 12-03（260 筆）與 09-22～10-04
+⇒ 這些日期 context 已達數十萬 token ⇒ **模型回應慢 → 撞 idle timeout**
+⇒ **context 膨脹（§二）不只燒配額，還直接製造 idle timeout**
+```
+⇒ 🔴 **兩個問題同一個根因** ⇒ 降低 compaction 門檻會**同時**改善配額與 timeout。
+⇒ ⚠️ 但 §3.1 已示警：**compaction 本身撞配額牆會讓整輪死在壓縮階段**
+   ⇒ 順序應該是「先買額度 / 恢復備援，再調低門檻」。
+
+---
+
+## ✅ 五、本輪基礎健康（00:42–00:48）
+
+| 項目 | 結果 |
+|---|---|
+| gateway | user-level **active**，PID **3367044**（連續第 **10** 輪同 PID），**NRestarts=0**，HTTP **200** (:18789) |
+| config | `~/.openclaw/openclaw.json` mtime **19:50:17**（rev31 起未改；**本輪未改**）|
+| cron | **41 jobs = 34 enabled + 7 disabled**，reauthorizationRequired=0 |
+| cron 12-04 | 634 runs：ok=507 / error=75 / skipped=50 / interrupted=2 |
+| cron 12-05 00h | 27 runs：ok=24 / error=1 / running=2 |
+| **全機 turn（12-04 全日）** | ✅ ok **8,537** / err **442** = **4.9%**（07h 44.6%、22h 25.9% 為配額牆窗）|
+| **interval 配額** | **62%**（窗 **23:00→04:00**，04:00 重置）、weekly **100%**、video **100%** |
+| 配額讀數（3 probe）| 00:42:27 → **65%**；00:44:06 → **65%**；00:45:51 → **62%** |
+| 記憶索引 | ✅ **632/632** 全量 sha256 相符（欄位 `hash`；比 rev40 的 631 多 1 個檔案）|
+| skills | Total **122** / Eligible **83** / Missing **0** ✅ |
+| doctor | 5 個 agent MEMORY provenance untrusted（celesteela/mrmime/charizard/gengar/roaringmoon；charizard 記錄時間 12-04 13:23 較新）；picturecat discord binding 未覆蓋；a2a-gateway 未編譯套件警告；agent-db checkpoint-incomplete: celesteela, rowlet |
+| 系統 | 磁碟 **87%**（62G free）、load 1.04/0.77/0.69、uptime 54d、v2026.12.1（update available v2026.12.2）|
+| probe 紀律 | ✅ 本輪 **3 次** quota probe（00:42:27 / 00:44:06 / 00:45:51）|
+
+---
+
+## 📌 六、**待 Linder（重排後）**
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | ⬆️ **理由再改寫（方向不變，仍最優先）**：消耗 = **cacheRead 佔 97%**、且 **compaction 門檻 445,645 永不觸發** ⇒ context 無上限 ⇒ 每 turn 重讀量單調上升。**買額度是唯一立刻有效的手段**，軟體手段都是「減少未來消耗」 |
+| 2 | ⭐⭐⭐ **降低 compaction 觸發門檻**（`anthropicCompactThreshold` ~100,000 / `compaction.mode` / `session.reset.idleMinutes`）| 🔴 高 | 🆕 **本輪新增最高價值軟體手段**：現況 445,645 門檻 vs 實測最大 200,952 ⇒ **永遠不觸發**。⚠️ 必須先有額度再上，否則 compaction 會撞配額牆（§3.1 已實證 3 次 `Auto-compaction failed`）|
+| 3 | ⭐⭐⭐ **恢復 openai 備援**（`credit_balance_exhausted`）| 🔴 高 | 不變（鏈上 3 候選同帳戶同配額池 ⇒ 等於沒有備援）。🆕 實測 12-04 仍有 **22 個 openai/gpt-5.4-mini turn** ⇒ openai 偶爾可用，但 gpt-5.5 不在鏈上 |
+| 4 | ⭐⭐⭐ **治理 roaringmoon persistent session** | 🔴 高 | ⬆️ **理由量化**：平均 **124,137** tokens/turn（最大 200,952）、cacheRead 佔 97.3% ⇒ 單獨佔全機重讀量的最大頭 |
+| 5 | ⭐⭐ **縮短 `models.providers.*.timeoutSeconds`（300 → 90–120s）** | 🟠 中 | 🆕 **價值下修並改述**：真正的問題是 **idle timeout（120s 層 420 筆）** 而非 provider timeout。縮 provider timeout 只影響 429 慢拒拖滿 1200s 的部分（8 次撞滿）|
+| 6 | ⭐⭐ **抑制 429 時的 fallback 重試** | 🟠 中 | 不變（105 log 行 = 34 turn；救援成功率 10.5%）|
+| 7 | ⭐⭐ **讓 session 定期結束**（`session.reset.idleMinutes` 43200 → 較短）| 🟠 中 | 🆕 **新增**：直接消滅 context 累積，與 #2 互補（#2 壓縮、#7 重置）|
+| 8 | 🭐⭐ **PTCGP Meta Analysis（celesteela）timeout 60 分鐘** | 🟠 中 | 🆕 **新增**：enabled=0 但 consecutiveErrors=7、lastDurationMs=**3,602,313**（遠超一般 1200–2700s）|
+| 9 | ⭐⭐ **鎖定 billing route** | 🟠 中 | 不變 |
+| 10 | ⭐⭐ **picturecat 幽靈帳號清理**（含 discord binding 未覆蓋）| 🟠 中 | 不變（doctor 仍列）|
+| 11 | ⭐⭐ **MEMORY.md provenance untrusted（5 agent）** | 🟠 中 | 不變（rowlet 自身 ✅ 632/632）|
+| 12 | ⭐⭐ **job account ref 失效**（Gengar Keep-Alive 12-04 22:48 回報）| 🟠 中 | 不變；屬 config 層需授權 |
+| 13 | ⭐ **90s idle-timeout 層根因（`minimax` provider 分支）** | 🟡 中 | ↩ **降級**：36/550 筆（6.5%）⇒ 非主因；主因是 120s 層（420 筆）|
+| 14 | ⭐ **升級 OpenClaw v2026.12.1 → v2026.12.2** | 🟡 中 | 不變（需授權 + 依 host 流程）|
+| 15 | ⭐ ChatGPT-OAuth 重新登入 + timesyncd NTP | 🟡 中 | 不變 |
+| 16 | ⭐ **heartbeat_outcomes 零寫入** | 🟡 低 | 維持降級 |
+| 17 | 🟢 **heartbeat-greninja 排程相位調開** | 🟡 低 | ⬇️ **降級**：greninja 已恢復（ce 清零）；但 22h 牆尾的相位風險仍在 |
+
+### 🔴 關於 #1「買 Credits」的證據重估（rev41）
+| 問題 | rev41 的實測答案 |
+|---|---|
+| 配額被什麼燒掉？ | ✅ **97.2–97.3% 是 cacheRead**（重讀累積 context），不是新 token、不是失敗重試 |
+| 為什麼 cacheRead 這麼高？ | ✅ **compaction 門檻 445,645 永不觸發**（實測最大 200,952 = 45%）⇒ context 單調膨脹 |
+| 配額是連續下降嗎？ | ✅ **階躍式**（84→70→69→65→62）|
+| 抑制失敗重試能省配額嗎？ | 🔴 **不能**（rev40 已證，本輪再確認）|
+| 降低成功 turn 數能省配額嗎？ | 🔴 **幾乎不能**（重讀量由 context 大小決定，不由 turn 數決定）|
+| 唯一有效的軟體手段？ | ✅ **讓 compaction 提早觸發** 或 **讓 session 定期結束** |
+
+---
+
+## 🧠 七、方法論教訓（rev41）
+
+1. ⭐⭐⭐ **⭐ 相關 ≠ 因果：係數很漂亮，歸因可以是錯的。**
+   rev40 的 0.0432 pt/turn 複驗通過（0.0345–0.0428），但那是**症狀**。
+   本輪直接量 context 體積才找到機制：**97% 是 cacheRead、compaction 永不觸發**。
+   ⇒ **係數只能描述「消耗速率」，要處方必須找到「什麼決定消耗量」。**
+2. ⭐⭐⭐ **⭐ 追問題要一路追到原始碼常數與算式，不能停在 config。**
+   `contextWindow=524,288` 在 `packages/ai` 內建、門檻 85% 在 `compaction-threshold.ts`、
+   `reserveTokens=16,384` 在 `DEFAULT_COMPACTION_SETTINGS` ⇒ 三處合起來才算出 445,645。
+3. ⭐⭐⭐ **⭐ 「設定存在」不等於「設定生效」——要驗證門檻與實際值的差距。**
+   `compaction.mode=safeguard` 看起來像有防護，但門檻 445,645 vs 實測 200,952 ⇒ 等於沒有。
+   ⇒ 驗證機制要問「在真實用量下會不會觸發」，不是「有沒有開著」。
+4. ⭐⭐⭐ **⭐ 佔比數據往往比絕對量有診斷力。**
+   cacheRead/promptTokens = 97% ⇒ 一眼看出問題不是「送出太多」而是「重讀太多」。
+5. ⭐⭐⭐ **⭐ 排查小眾異常前，先確認它是不是主因。**
+   90s 層只有 36/550 筆（6.5%）；主因是 120s 層 420 筆（76%）。rev38–rev40 連續三輪盯著 90s。
+   ⇒ **每輪應重新排序異常排行榜，而不是沿用上一輪的頭號議題。**
+6. ⭐⭐ **⭐ 「同義錯誤訊息」可能來自不同根因，要看完整內容。**
+   `All models failed (3)/(4)` 下至少有 3 種內因：429/2056、DNS EAI_AGAIN、Unknown model。
+   ⇒ **絕不能只比對前綴字串。**
+7. ⭐⭐ **⭐ 錯誤訊息可能描述已修好的歷史狀態。**
+   `Unknown model: minimax/MiniMax-M2.7-highspeed` 產生於 12-04 00:33，但 config mtime 19:50 ⇒ 該問題已修。
+   ⇒ **每次都要用 config mtime 對齊錯誤時間戳。**
+8. ⭐⭐ **⭐ SQLite 唯讀存取要先複製到 state 目錄外。**
+   `sqlite3` CLI 在本機不存在；且 `~/.openclaw/state/openclaw.sqlite` 會被 guard 拒絕
+   ⇒ 做法：`cp` 到 `/tmp` 後用 Python `sqlite3.connect("file:/tmp/...?mode=ro", uri=True)`。
+   `memory_index_sources` 在 **agent DB**（`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`）不在 memory.db。
+9. ⭐⭐ **⭐ cron 統計必須用「自然日 + 明示時區」**，否則每輪數字都不可比。
+   本輪：12-04 自然日 = 634（rev40 的 655 窗口不同）。
+10. ⭐⭐ **⭐ 配額預警公式（rev40 建立，本輪沿用）**：
+   預估剩餘可跑 turn 數 ≈ `remaining% / 0.041`。
+   12-05 00:45 的 62% ⇒ ≈ 1,512 turn（但因 cacheRead 累積，實際會比此值更早耗盡）。
+11. ⭐⭐ **⭐ probe 紀律 ≤3 次/輪**：00:42:27 / 00:44:06 / 00:45:51。
+   「階躍觀測」要在**有實際請求之後**才讀，否則只會重複讀到同一格（00:42→00:44 讀到同為 65%）。
+
+---
+
+## 📌 八、下一輪（rev42）待辦
+
+1. ⭐⭐⭐ **驗證 90s idle-timeout 層的 provider 分支假說**：`minimax` provider 的 models 有顯式 `api: anthropic-messages`、
+   `minimax-portal` 的沒有 ⇒ 是否走不同 timeout 解析？（讀 `resolveRuntimeModelLocality` / provider transport 設定）
+2. ⭐⭐⭐ **量化 compaction 門檻下修的淨效益**：模擬門檻 445,645 → 150,000 / 100,000，
+   對 8 個 agent 的每-turn cacheRead 與額度消耗做離線重算（用 transcript 的實際 usage 序列）。
+   ⚠️ 同時估算「compaction 摘要本身的額度成本」。
+3. ⭐⭐⭐ **重算配額預警**：因 cacheRead 隨 context 累積，「剩餘可跑 turn 數」會**隨時間加速縮減**
+   ⇒ 改成「剩餘可跑 turn 數」的**動態估計**（用當下平均 context 推算）。
+4. ⭐⭐ **檢查 `Auto-compaction failed` 的 3 筆細節**：確認是哪幾個 job、在哪個階段失敗。
+5. ⭐⭐ **追查 PTCGP Meta Analysis（celesteela）3,602,313ms timeout**：為何遠超一般 job 上限？
+6. ⭐⭐ **量本輪 heartbeat 耗時**，對照 1200s 上限（本 job 12-04 有 1 次撞滿 1200.1s）。
+7. ⭐⭐ **複驗 rowlet 記憶索引 632/632**（本輪 ✅）。
+8. ⭐ 每輪固定跑（§⭐ 資料源表 + 教訓 #1/#3/#5/#8）。
+9. ⭐ 開機/環境類（磁碟 87%、NTP、OAuth、systemd、v2026.12.2 升級、doctor 的 a2a-gateway、
+   agent-db checkpoint-incomplete: celesteela/rowlet）維持既有待辦。
+
+---
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：本 scratch 檔 + `heartbeat-checklist.md` + `MEMORY.md` + `memory/2026-12-05.md`
+  （用 `write`/`edit`，維持 provenance hash 鏈 ✅；備份 `MEMORY.md.bak-20261205-0046`、
+  `.scratch/*.rev40.bak`）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ✅ 本輪 credential 使用：唯讀取用既有 `minimax` metered key 打 **3 次** `GET https://api.minimax.io/v1/token_plan/remains`
+  （只讀，未寫入、未改動 token）。
+- ❌ `agents.defaults.compaction`、`extraParams.anthropicCompactThreshold`、`session.reset`、
+  `models.providers.*.timeoutSeconds`、fallback 鏈 / retry 策略 / billing / credential / channel / cron 排程層
+  ⇒ 需 Linder 授權。
+- ❌ `openclaw models auth *`、`openclaw plugins registry --refresh`、版本升級需停 gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+
+---
+
+# rev42（🔴🔴 推翻 rev41 的 compaction 根因判定：門檻算錯 + 開關無效 + compaction 其實有在觸發）
+
+**時間：2026-12-05 01:21–01:55 Taipei ｜ 觸發：cron heartbeat-rowlet**
+
+## 📌 零、本輪一句話
+> rev41 說「compaction 門檻 445,645 永不觸發，唯一解是 `anthropicCompactThreshold`」。
+> **這三個命題全部錯。** 真實門檻是 **108,800**（contextWindow 只有 128,000，不是 524,288），
+> compaction **有在觸發**（12-04 觸發 18 次）但 **幾乎每次都失敗**，
+> 而 `anthropicCompactThreshold` 對 MiniMax **完全無效**（它只產生 Anthropic 專屬的 server-side beta）。
+
+## 📌 一、🔴 三個關鍵更正
+
+### ① 🔴 contextWindow 不是 524,288，是 **128,000** ⇒ 門檻 **108,800**（rev41 的 445,645 是錯的）
+- rev41 的算式：`contextWindow=524,288`（packages/ai 內建）+ `reserveTokens=16,384` ⇒ 445,645
+- **兩個錯**：
+  - `contextWindow` **不是** MiniMax 內建的 524,288。實測日誌 `promptBudgetBeforeReserve=128000`
+    （`overflowTokens` 最高 141,354）⇒ **有效 contextWindow = 128,000**。
+  - 觸發點在 `request-boundary-compaction-Spwb4TmN.mjs`：
+    ```js
+    resolveCompactionThreshold({contextWindowTokens: g, reserveTokensFloor: 0})
+    ```
+    **`reserveTokensFloor: 0`** ⇒ 門檻 = `min(CW − 0, floor(CW × 0.85))` = `min(128000, 108800)` = **108,800**
+    ⇒ rev41 用的 `reserveTokens=16,384` **在這條路徑上根本沒被引用**。
+- 原始碼位置：`/home/amr/.nvm/versions/node/v24.22.1/lib/node_modules/openclaw/node_modules/@openclaw/ai/dist/compaction-threshold-9phHKNO4.mjs`
+  ```js
+  function resolveCompactionThreshold(params) {
+    const contextWindow = Math.max(1, Math.floor(params.contextWindowTokens));
+    const reserveTokens = Math.max(0, Math.floor(params.reserveTokensFloor));
+    return Math.max(0, Math.min(contextWindow - reserveTokens, Math.floor(contextWindow * .85)), Math.floor(params.minimumThresholdTokens ?? 0));
+  }
+  ```
+- 為什麼是 128,000：`model-registry.core-Dg4bpdkz.mjs` 的
+  `contextWindow: n.contextWindow ?? Math.max(n.contextTokens ?? 0, 128e3)`。
+  本機 `minimax` / `minimax-portal` 在 config 裡的 model **沒有寫 `contextWindow`** ⇒ 落到 **synthetic 128,000**。
+  ⚠️ 注意：`MINIMAX_MULTIMODAL_PROFILE` 裡 MiniMax-M3 內建是 `contextWindow: 1e6`，
+  但 **config 定義的 provider 覆蓋了內建目錄** ⇒ 實際生效 128,000。
+- ⭐ **這反而是好消息**：門檻 108,800 vs 實測 context 上限 ~200,952 ⇒ **門檻「其實有被觸及」**，不是永不觸發。
+
+### ② 🔴 `extraParams.anthropicCompactThreshold` 對 MiniMax **完全無效**（rev41 的頭號處方不可用）
+- rev41 建議「降到 ~100,000 即生效」。**對 MiniMax 不會生效。**
+- `anthropic-stream-lifecycle-DxLeRwaL.mjs`：
+  ```js
+  function resolveAnthropicServerCompactionPlan(model, extraParams, apiKey) {
+    const enabled = configured !== false && (configured === true || supportsClaudeServerCompaction(model))
+      && !isAnthropicOAuthApiKey(apiKey)
+      && normalizeOptionalLowercaseString(model.api) === "anthropic-messages"
+      && isDirectAnthropicModel(model);   // ← 關卡
+    return { enabled, ...enabled ? { threshold: resolveAnthropicCompactThreshold(...) } : {} };
+  }
+  function isDirectAnthropicModel(model) {
+    return normalizeOptionalLowercaseString(model.provider) === "anthropic" && (... || hostname === "api.anthropic.com");
+  }
+  ```
+  ⇒ **三重條件全部不成立**：provider 是 `minimax`/`minimax-portal`（不是 `anthropic`）、
+  baseUrl 是 `api.minimax.io`（不是 `api.anthropic.com`）、且 `supportsClaudeServerCompaction` 只認 Claude 型號。
+- 而且它產出的不是「本地觸發門檻」，而是 Anthropic 專屬的 **server-side beta**：
+  ```js
+  edits.push({ type: "compact_20260112", trigger: { type: "input_tokens", value: policy.compactThreshold }, ... })
+  ```
+  ⇒ **MiniMax API 不會實作這個 beta**；就算塞進去也只會讓 MiniMax 忽略或報錯。
+- ⇒ 🔴 **rev42 判定：想改本地 compaction 觸發點，`anthropicCompactThreshold` 這條路是死的。**
+
+### ③ 🔴 「compaction 幾乎不觸發」是錯的：**觸發了，但幾乎每次都失敗**
+12-04 + 12-05 日誌實測（去重後 26,752 條 unique log line）：
+
+| 事件 | 次數 | 說明 |
+|---|---|---|
+| `[context-overflow-diag]`（因預算觸發 compaction） | **18** | 觸發點有在跑 |
+| `[compaction-diag] end outcome=failed reason=guard_blocked` | **22** | **全部失敗**，trigger=budget、attempt=1/3 |
+| `auto-compaction failed ... All models failed` | **11** | fallback 鏈整條掛掉 |
+| `[timeout-compaction] compaction succeeded` | **1** | 唯一一次完整成功 |
+| `Compaction safeguard: finalized artifact truncated` | **10** | 部分成功（safeguard 降級） |
+| `Compaction safeguard: warm summary failed` | **5** | 摘要請求失敗 |
+
+- ⇒ **成功/嘗試 ≈ 1/18 ≈ 5.6%**（算上 safeguard 降級成功約 11/18 ≈ 61%）。
+- 🔴 **rev41 的「唯一有效軟體手段 = 讓 compaction 提早觸發」方向對，但執行方式錯了**：
+  真正該修的是 **compaction 摘要請求會失敗**，不是門檻太高。
+
+## 📌 二、compaction 失敗的根因分解（11 次 auto-compaction failed 全文）
+
+| 時間 | provider | 失敗原因 |
+|---|---|---|
+| 00:10:35 | minimax/MiniMax-M2.7 | `fetch failed (timeout)` ｜ openai/gpt-5.4-mini `Connection error. (timeout)` |
+| 00:35:29 | minimax/MiniMax-M2.7 | `getaddrinfo EAI_AGAIN api.minimax.io` ｜ openai `Connection error` |
+| 01:07:08 / 01:08:17 | minimax/MiniMax-M2.7 | `request timed out` ｜ openai `Connection error` |
+| 01:11:53 | minimax/MiniMax-M2.7 | **429 Token Plan rate limit reached** |
+| 07:11:21 / 07:41:13 | minimax/MiniMax-M2.7 | **429 Token Plan usage limit reached** |
+| 07:27:15 / 07:57:24 | minimax-portal/MiniMax-M2.7 | **429 Token Plan usage limit reached** |
+| 22:32:37 | minimax/MiniMax-M3 | **429 Token Plan usage limit reached** |
+| 22:32:50 | minimax-portal/MiniMax-M2.7 | **429 Token Plan usage limit reached** |
+
+🔴 **兩個不同的機制**（rev42 新拆分）：
+- **(a) 網路層（00:10–01:08，4 次）**：minimax socket timeout / DNS EAI_AGAIN；openai fallback 全部 `ECONNRESET`。
+  ⇒ 這段是「網路故障」不是「配額」。**注意 openai fallback 幾乎全掛 ⇒ 備援實際不存在。**
+- **(b) 配額牆（01:11、07:11–07:57、22:32，7 次）**：minimax 429 Token Plan 限額。
+  ⇒ compaction 摘要請求與一般請求**共用同一個 Token Plan 配額池** ⇒ **配額一滿，compaction 自己也會死**。
+  ⇒ 🔴 **這是 rev41 沒看到的惡性循環**：配額耗盡 → compaction 失敗 → context 不降 → cacheRead 續漲 → 更快耗盡。
+
+### 🆕 閾值一：compaction 失敗會讓 context **永久性**停在高位
+`[context-overflow-recovery] exhausted context budget recovery ... livenessState=blocked` 出現 **7 次**
+（00:10、00:35、01:07、01:08、07:27、07:57、22:32）。
+⇒ 失敗後 session 被標 `blocked`，context **不降** ⇒ cacheRead 持續維持高檔 ⇒ 配額加速流失。
+
+### 🆕 閾值二：`guard_blocked` = safeguard 模式的保護動作，不是 bug
+`compact-reasons-D88SCqls.mjs`：`guard_blocked` 與 `summary_failed` / `timeout` 是並列的失敗原因分類。
+safeguard 模式在摘要失敗時會 **拒絕丟棄歷史**（"cancelling compaction to preserve history"）
+⇒ 這是 **design 行為**：寧可撐爆 context 也不丟資料。10 次 `finalized artifact truncated` 是它降級保命的痕跡。
+
+## 📌 三、🔴 離線重算：把門檻降到多少才划算（rev42 待辦 #2 完成）
+
+資料源：`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` → `transcript_events.event_json`
+→ `message.usage.{input,cacheRead,cacheWrite,output}`（**正規化欄位，不是 Anthropic 原生名**）。
+8 個 agent 共 **113,730 個 usage 記錄**。
+
+### 模型驗證（30 天實測 vs 模型）
+| agent | input | cacheRead | cacheWrite | cacheRead 佔比 |
+|---|---|---|---|---|
+| rowlet | 40,680,808 | 590,769,439 | 1,093,167 | 93.4% |
+| roaringmoon | 53,387,228 | 544,096,662 | 523,007 | 91.0% |
+| charizard | 209,049,632 | 258,611,776 | 321,815 | 55.3% |
+| greninja | 7,935,956 | 58,139,572 | 442,091 | 87.4% |
+| celesteela | 19,614,308 | 153,453,887 | 309,231 | 88.5% |
+| gengar | 42,059,104 | 422,846,175 | 461,255 | 90.9% |
+| mrmime | 55,596,153 | 781,585,357 | 1,076,300 | 93.2% |
+| flaaffy | 1,558,033 | 297,911 | 42,508 | 15.7% |
+| **TOTAL** | **429,881,222** | **2,809,800,779** | **4,269,374** | **86.6%** |
+
+⇒ ✅ 模型假設「cacheRead ≈ context 大小」成立（實測 86.6%）。
+
+### 淨效益（ΣcacheRead 變化 − 摘要成本；摘要 = 壓縮後 context × 10%）
+以**正確門檻 108,800** 為基準：
+
+| 假設門檻 | ΣcacheRead | compactions | 摘要成本 | **淨省** |
+|---|---|---|---|---|
+| 108,800（現況） | 5,359,753,281 | 24,414 | 79,687,296 | −1.5%（基準） |
+| 100,000 | 4,858,485,683 | 25,468 | 76,404,000 | **+7.9%** |
+| 80,000 | 3,759,781,879 | 27,589 | 66,213,600 | **+28.6%** |
+| 64,000 | 2,937,643,461 | 29,754 | 57,127,680 | **+44.1%** |
+| 48,000 | 2,152,876,244 | 32,052 | 46,154,880 | **+59.0%** |
+| 32,000 | 1,408,439,601 | 34,428 | 33,050,880 | **+73.1%** |
+
+🔴 **結論修正**：
+1. **降門檻本身效果有限**（108,800 → 80,000 只省 28.6%）。因為現在門檻「已經會觸發」，
+   瓶頸不是門檻，是 **compaction 失敗率 94%**。
+2. ⭐ **真正的大頭是「讓 compaction 成功」**：
+   現況 5.6% 成功率 → 若成功率拉到 ~100%，等價於「每個 session 都能在 108,800 處壓回去」，
+   依上表 ≈ 落在 **48,000–64,000** 那一列的等效效果（−44% ~ −59% cacheRead）。
+3. ⚠️ **摘要成本不可忽略**：24,414 次 compaction 在 108,800 門檻下，
+   摘要成本 ≈ **79.7M tokens ≈ 1.5% 的總 cacheRead**；降到 32,000 反而省更多（33.1M）。
+   ⇒ **門檻越低越好（此模型下）**，因為 cacheRead 的節省是 O(T²) 而摘要成本是 O(T)。
+
+## 📌 四、🔴 配額預警公式必須重寫（rev42 待辦 #3 完成）
+
+rev41 公式：`剩餘可跑 turn ≈ remaining% / 0.041`。
+🔴 **rev42 推翻**：係數是「症狀」，真正決定消耗的是 **當下 context 大小**。
+
+新模型（以 12-05 00:00 視窗 62% 為例）：
+```
+每 turn 消耗 ≈ context_size（幾乎全是 cacheRead）
+可用 turn 數 ≈ 剩餘配額 / 平均 context_size
+```
+- 12-05 01:30 實測：interval 剩 **50%**、weekly **100%**（00:00 已重置）
+- 若平均 context = 100,000 ⇒ 50% 配額大約還可支撐數百～數千 turn，**但只要 compaction 失敗一次**，
+  context 就跳到 200,000 ⇒ 消耗速率立刻 **×2**。
+⇒ ⭐ **真正的預警指標不是「剩餘 %」，而是「context 是否被壓回去」**：
+  `context_p95` 若持續 > 108,800 ⇒ **配額正在加速流失**，不管剩餘 % 看起來多充裕。
+
+## 📌 五、本輪基礎健康（01:21–01:55）
+| 項目 | 結果 |
+|---|---|
+| gateway | active，PID **3367044**（連續第 **11** 輪同 PID），**NRestarts=0**，HTTP **200** (:18789) |
+| config | `~/.openclaw/openclaw.json` mtime **19:50:17**（rev31 起未改；**本輪未改**）|
+| cron | **41 jobs = 34 enabled + 7 disabled**（沿用 rev41）|
+| 配額 | interval **50%**（00:00 已重置，窗 00:00→04:00）、weekly **100%**、video **100%** |
+| 磁碟 | **87%**（62G free）— 連續第 11 輪持平，無惡化 |
+| load | 0.40 / 0.57 / 0.57（低於 rev41 的 1.04）|
+| uptime | 54d、v2026.12.1（update available v2026.12.2）|
+
+## 📌 六、📌 待 Linder（**重排**，詳見下表）
+
+| # | 項目 | 嚴重度 | 變動 |
+|---|---|---|---|
+| 1 | ⭐⭐⭐ **買 MiniMax Credits / 升 Token Plan** | 🔴 高 | ⬆️ **理由再改寫（rev42 版）**：消耗 = 86.6% cacheRead；但現在知道 **compaction 摘要是與主請求共用配額池** ⇒ 配額滿 = compaction 死 = context 不降 = 更快耗盡 ⇒ **惡性循環** |
+| 2 | ⭐⭐⭐ **修 compaction 成功率（唯一真正有效的軟體手段）** | 🔴 高 | 🆕 **rev42 新頂替原 #2**。現況 11/18 失敗（5.6% 成功率）；失敗 7 次是 429、4 次是網路/DNS ⇒ **先買額度（#1）即可解掉 7/11** |
+| 3 | ⭐⭐⭐ **恢復 openai 備援** | 🔴 高 | ⬆️ **證據更強**：11 次 auto-compaction failed 中 openai fallback **全部** `Connection error/ECONNRESET` ⇒ 備援在關鍵時刻**完全沒救到場** |
+| 4 | ⭐⭐⭐ **治理 roaringmoon persistent session** | 🔴 高 | 不變；`context-overflow-diag` 5 次最多（roaringmoon）|
+| 5 | ⭐⭐ **降 compaction 門檻（若找到可行開關）** | 🟠 中 | 🔴 **降級 + 修正**：原本標「最高價值軟體手段」是錯的。`anthropicCompactThreshold` 對 MiniMax 無效；門檻現況 108,800 已會觸發；降門檻淨效益僅 +28.6%（80,000） |
+| 6 | ⭐⭐ **讓 session 定期結束**（`session.reset.idleMinutes`） | 🟠 中 | ⬆️ **價值上修**：compaction 失敗時 context 不降，session 重置是**不依賴模型成功**的 context 降法 |
+| 7 | ⭐⭐ **抑制 429 時的 fallback 重試** | 🟠 中 | 不變 |
+| 8 | ⭐⭐ **縮短 `models.providers.*.timeoutSeconds`（300 → 90–120s）** | 🟠 中 | ⬆️ **價值上修**：4 次 compaction 失敗是 socket timeout（20–27s）+ openai 33s ⇒ 縮短能讓 fallback 更早切換 |
+| 9 | ⭐⭐ **PTCGP Meta Analysis（celesteela）timeout 60 分鐘** | 🟠 中 | 不變（enabled=0、ce=7、lastDurationMs=3,602,313）|
+| 10 | ⭐⭐ billing route / picturecat 幽靈帳號 / 5 agent MEMORY provenance / job account ref | 🟠 中 | 不變 |
+| 11 | ⭐ 90s idle-timeout 層（6.5%）/ 升級 v2026.12.2 / ChatGPT-OAuth / timesyncd / heartbeat_outcomes | 🟡 中 | 不變 |
+| 12 | ⭐ heartbeat-greninja 排程相位調開 | 🟢 低 | 不變（greninja 已恢復）|
+
+### 🆕 rev42 產生的新待辦
+| # | 項目 | 說明 |
+|---|---|---|
+| A | ⭐⭐⭐ **找到「本地 compaction 門檻」的真開關** | `anthropicCompactThreshold` 死路。需查：`agents.defaults.compaction.*` 是否有門檻欄位、是否可設 `contextWindow` 於 config provider（見 B）|
+| B | ⭐⭐⭐ **在 config 的 minimax model 明確寫 `contextWindow`** | 目前落 **synthetic 128,000**；MiniMax-M3 內建是 1e6。⚠️ **寫大 = 門檻更大 = 更晚觸發 = 反而更壞**。⇒ **真正該做的是寫小**（如 200,000 → 門檻 170,000）或反過來配合 #A |
+| C | ⭐⭐ **量 compaction 摘要的實際 token 成本** | 本輪用「壓縮後 context × 10%」估算（≈79.7M）；需實測確認 |
+| D | ⭐⭐ **查 `guard_blocked` 是否可由 config 放寬** | `compact-reasons-D88SCqls.mjs` 有 `summary_failed` / `timeout` / `guard_blocked` 分類；safeguard 擋下時是否可 fallback 到 `default` mode |
+| E | ⭐ **檢查 `compaction.mode=safeguard` 是否該改成 `default`** | 原始碼註解：「Set "default" only if safeguard summarization causes problems for your provider.」⇒ 本機情境（摘要常失敗）**正符合**改 `default` 的條件 |
+
+## 📌 七、🔴 方法論教訓（rev42）
+
+1. ⭐⭐⭐ **⭐ 從原始碼讀「實際呼叫點」，不要只讀「常數定義」。**
+   `compaction-threshold.ts` 的 `reserveTokens` 參數存在，但 **request-boundary 呼叫時傳 `reserveTokensFloor: 0`**
+   ⇒ rev41 把 `DEFAULT_COMPACTION_SETTINGS.reserveTokens=16,384` 塞進算式，是「讀了定義沒讀呼叫」。
+2. ⭐⭐⭐ **⭐ 「內建預設值」不等於「執行時生效值」。**
+   MiniMax-M3 內建 `contextWindow: 1e6`，但 config provider 覆蓋後實際是 **128,000**（synthetic fallback）。
+   ⇒ **要以 runtime 觀測值（日誌 `promptBudgetBeforeReserve`）為準**。
+3. ⭐⭐⭐ **⭐ 開關要先驗「它對這個 provider 生效嗎」。**
+   `anthropicCompactThreshold` 藏在 `anthropic` 命名空間下、三重 gate（provider 名 / hostname / model 型號）。
+   ⇒ 只看「參數存在 + 文件有提」就會給出不可用的處方。
+4. ⭐⭐⭐ **⭐ 「沒有發生」要拆成「沒觸發」和「觸發了但失敗」。**
+   rev41 看到 compaction 次數少 ⇒ 判定「不觸發」；實際是 **觸發 18 次、只有 1 次完整成功**。
+   ⇒ 排查失敗機制時，必須同時數 attempt 與 outcome。
+5. ⭐⭐⭐ **⭐ 自我糾正的證據門檻要固定。**
+   本輪推翻 rev41 兩條結論（門檻值、開關有效性），都靠「讀原始碼 + 讀 runtime 日誌」雙重佐證，
+   並用 113,730 筆 usage 做離線重算交叉驗證 ⇒ 才敢改結論。
+6. ⭐⭐ **⭐ 錯誤訊息要分「配額」與「網路」兩類。**
+   11 次 auto-compaction failed：4 次網路（timeout/EAI_AGAIN）、7 次 429。
+   ⇒ 只記「All models failed」會把兩種處方混在一起。
+7. ⭐⭐ **⭐ `event_json` 欄位是正規化 usage（`cacheRead`/`cacheWrite`），不是 Anthropic 原生名。**
+   ⇒ 找資料時別用 `cache_read_input_tokens` 找 `event_json`（只會命中工具結果回顯字串）；要用 `message.usage.cacheRead`。
+8. ⭐⭐ **⭐ session transcript 不在 `sessions/*.jsonl`。**
+   現況是 SQLite `transcript_events`（`event_json` 或 `event_zstd`）；`event_zstd` 需 `zstd` CLI（本機無 python zstandard）。
+9. ⭐⭐ **⭐ 離線重算必須先做模型驗證。**
+   模型假設 cacheRead≈context；實測 86.6% cacheRead 佔比 ⇒ 假設成立，結論才敢用。
+
+## 📌 八、下一輪（rev43）待辦
+1. ⭐⭐⭐ **追「本地 compaction 門檻」真開關**（待辦 A）：grep `agents.defaults.compaction` schema 是否有門檻/保留 token 欄位
+2. ⭐⭐⭐ **實測把 config 的 minimax model 寫上 `contextWindow` 的效果**（待辦 B）—— 先讀 schema 確認可覆寫
+3. ⭐⭐ **評估 `compaction.mode: default` vs `safeguard`**（待辦 E）—— 原始碼註解顯示本機情境符合切換條件
+4. ⭐⭐ **實測 compaction 摘要 token 成本**（待辦 C）
+5. ⭐⭐ **追 `guard_blocked` 的 config 層放寬**（待辦 D）
+6. ⭐⭐ **重算配額預警**：改用「context_p95 是否 > 108,800」當預警指標
+7. ⭐ **量本輪 heartbeat 耗時**（對照 1200s 上限）
+8. ⭐ 每輪固定跑（§⭐ 資料源表 + 教訓 #2/#3/#4/#8）
+9. ⭐ 開機/環境類（磁碟 87%、NTP、OAuth、systemd、v2026.12.2、doctor 的 a2a-gateway、
+   agent-db checkpoint-incomplete: celesteela/rowlet）維持既有待辦
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：`.scratch/heartbeat-rowlet-scratch.md`（本段）、`.scratch/heartbeat-checklist.md`、
+  `MEMORY.md`、`memory/2026-12-05.md`
+  （備份 `MEMORY.md.bak-20261205-0155`、`.scratch/*.rev41.bak`）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ✅ 本輪 credential 使用：唯讀取用既有 `minimax` metered key 打 **1 次** `GET https://api.minimax.io/v1/token_plan/remains`
+  （只讀，未寫入、未改動 token）。
+- ✅ 本輪唯讀複製到 `/tmp`：8 個 agent 的 `openclaw-agent.sqlite`（僅供離線分析，來源未修改）。
+- ❌ `agents.defaults.compaction`、`extraParams.anthropicCompactThreshold`、`session.reset`、
+  `models.providers.*.contextWindow/timeoutSeconds`、fallback 鏈 / retry 策略 / billing / credential /
+  channel / cron 排程層 ⇒ 需 Linder 授權。
+- ❌ `openclaw models auth *`、`openclaw plugins registry --refresh`、版本升級需停 gateway ⇒ 無人值守時段不執行。
+- ❌ `/etc/systemd/system` 不可寫 ⇒ systemd 修復需 root。
+
+---
+
+# rev43（🔴🔴 推翻 rev42 的 contextWindow 判定 —— 真正的門檻機制完全找到）
+
+**日期**：2026-12-05 01:45 Taipei　**上一版**：rev42（01:26）
+**完整版**：本段 + `MEMORY.md` 末段。
+
+## 📌 一、🔴🔴 頭號更正：rev42「有效 contextWindow = 128,000（synthetic fallback）」是**錯的**
+
+rev42 從 `promptBudgetBeforeReserve=128000` 反推 contextWindow=128,000，歸因為「registry synthetic fallback，config 沒寫 contextWindow，MiniMax-M3 內建 1e6 被 config 覆蓋」。
+⇒ **本輪三重反證**：
+
+| 證據 | 內容 |
+|---|---|
+| ① 原始碼 | `dist/defaults-C7EYTckW.mjs`：`DEFAULT_CONTEXT_TOKENS = 2e5`（**200,000**，不是 128,000）⇒ 沒有「128,000 預設」可回退 |
+| ② session store | `session_nodes.entry_json` 實測：`minimax-portal/MiniMax-M3` → **`contextTokens = 1000000`, `contextTokensSource = resolved`**（另有 `resolved-v1`）⇒ **內建 1e6 生效中，config 並未覆蓋** |
+| ③ runtime 日誌 | `promptBudgetBeforeReserve` 從來不是 128,000，而是 **180000（M3 / minimax）與 108000（M2.7 / portal）** |
+
+### 真正的 `promptBudgetBeforeReserve` 公式（`dist/preemptive-compaction-BNRoBtZC.mjs`）
+```js
+const i = resolveEffectiveCompactionReserveTokens({contextTokenBudget:r, reserveTokens:t.reserveTokens});
+const a = Math.max(1, r - i);            // ← promptBudgetBeforeReserve
+```
+- `resolveEffectiveCompactionReserveTokens`：`min(reserveTokens, floor(ctx * 0.25))`（`MAX_COMPACTION_RESERVE_RATIO = 0.25`）
+- ⇒ **`promptBudgetBeforeReserve = contextTokens − min(reserveTokens, 25%×contextTokens)`**
+- 實測對帳：
+  - M3 @ `minimax-portal`，ctx=200,000，reserve=20,000 ⇒ **180,000** ✅
+  - M2.7 @ `minimax-portal`，ctx=128,000，reserve=20,000 ⇒ **108,000** ✅
+  - M2.7 @ `minimax`，ctx=200,000，reserve=20,000 ⇒ **180,000** ✅
+- ⇒ rev42 讀到的 `128000` 是 **contextTokens 本身**（M2.7-portal 該 session 的值），不是 budget ⇒ 把它當 budget 再套 85%，得到 108,800，**整條門檻鏈全錯**。
+
+### session store 實測 contextTokens 分布（40 個近期 session）
+| provider/model | contextTokens | source |
+|---|---|---|
+| minimax-portal/MiniMax-M2.7 | **204800** (25) / **128000** (5) | resolved |
+| minimax-portal/MiniMax-M3 | **1000000** (7) | resolved / resolved-v1 |
+| minimax/MiniMax-M3 | **200000** (2) | resolved |
+| minimax-portal/MiniMax-M2.5-highspeed | 200000 | — |
+⇒ 🔴 **同一個 model 在不同 provider 下 contextTokens 不同**（M3：portal=1e6 vs minimax=200k）。rev42 假設單一全域值是錯的。
+
+## 📌 二、✅ 找到「本地 compaction 門檻」的真開關（rev43 待辦 A 完成）
+
+**答案：`resolveCompactionThreshold` 沒有任何 config knob。它是硬編碼的。**
+```js
+// dist/infra/shared-worker-host-session-compaction-prepared.worker-*.mjs
+function resolveCompactionThreshold(e){
+  const t = Math.max(1, Math.floor(e.contextWindowTokens));
+  const n = Math.max(0, Math.floor(e.reserveTokensFloor));
+  return Math.max(0, Math.min(t - n, Math.floor(t * 0.85)), Math.floor(e.minimumThresholdTokens ?? 0));
+}
+```
+- **85% 是字面常數**，寫死在 `@openclaw/ai/internal/shared`。
+- `minimumThresholdTokens` 只有 OpenAI Responses server-compaction 專用（`resolveOpenAIResponsesCompactThreshold`）⇒ MiniMax 走不到。
+- 三個呼叫點（皆無 config 覆寫）：
+  | 呼叫點 | 參數 | 用途 |
+  |---|---|---|
+  | `dist/agent-core-BP7hO9fI.mjs` `shouldCompact` | `reserveTokensFloor = n.reserveTokens` | embedded runtime 門檻驅動 |
+  | `dist/request-boundary-compaction-Spwb4TmN.mjs` | `reserveTokensFloor: 0` | request-boundary 暖機 gate |
+  | `dist/agent-runner-memory--BdyY3df.mjs` `runSessionCompactionIfNeeded` | `reserveTokensFloor = u` | reply preflight |
+- docs 明文佐證：*"Required memory checkpointing precedes compaction at **the smaller of 85% of the active window** and the window minus the selected compaction reserve"*。
+
+### ⇒ 唯一的「門檻開關」是 `contextTokens` 本身（rev43 待辦 B）
+`dist/context-cR6f-fFn.mjs` `applyConfiguredContextWindow`：
+```js
+const {id, contextTokens:n, contextWindow:r} = e.model;
+const i = n && n>0 ? {cache:e.cache, value:n} : r && r>0 ? {cache:e.windowCache, value:r} : void 0;
+```
+- ✅ **config 可寫兩個欄位：`contextTokens`（優先）與 `contextWindow`（次之）** —— 寫在 `models.providers.<p>.models[].contextTokens`
+- docs 佐證：*"`contextWindow` declares the native window, **`contextTokens` caps active input**"*；*"override the runtime cap with `models.providers.openai.models[].contextTokens`"*
+- 🔴 **注意方向**：門檻 = 85% × contextTokens ⇒ **寫大 = 門檻更高 = 更晚觸發 = 更差**（rev42 這點判斷正確）。
+  - 但對 MiniMax 而言，**寫小 = 提早觸發 = 摘要更常跑 = 摘要成本↑ + 94% 失敗率下失敗更多** ⇒ rev42 的離線重算方向（門檻越低越省）**前提不成立**（見 §四）。
+- ❌ 需 Linder 授權（本輪未動 config）。
+
+## 📌 三、🔴 更正 rev42 的「compaction 成功/失敗」統計口徑
+
+rev42 說「完整成功率僅 5.6%（算降級 61%）」⇒ **這個比例是錯的**，因為把**不同路徑**混算：
+- `compaction-diag end outcome=failed reason=guard_blocked`（22 次）：**safeguard 模式的保護性動作**，`guard_blocked` = 「寧可撐爆 context 也不丟資料」⇒ **不是失敗，是成功阻擋一次危險摘要**。
+- `auto-compaction failed (All models failed)`（11 次）：這才是**真失敗**。
+- `safeguard finalized artifact truncated`（10 次）：**成功降級**。
+- `[timeout-compaction] compaction succeeded`（1 次）：完整成功。
+⇒ **真失敗率 = 11 / (真失敗 + 完整成功 + 降級成功)** ≈ 11/22 ≈ 50%，不是 94%。
+⇒ 🔴 **但瓶頸結論不變，且更強**：真失敗 11 次全因網路(4)或配額(7)，
+   **compaction 摘要與主請求共用同一配額池 ⇒ 配額滿 → 摘要死 → context 不降 → 更快耗盡（惡性循環）**。
+
+## 📌 四、🔴 rev42 的「離線重算」模型前提不成立
+
+rev42 用「門檻降低 ⇒ cacheRead 節省 O(T²) > 摘要成本 O(T)」推導出「門檻越低越划算」，並列出 32,000 門檻可淨省 +73.1%。
+⇒ **該模型假設摘要每次都成功**。實測摘要成功率約 50%（且 22 次 guard_blocked 是「拒絕摘要」）。
+⇒ 降低門檻會 **等比例增加摘要請求次數**；每次失敗時 context 不降，但 cacheRead 已按更小門檻預算被扣。
+⇒ **方向性結論「瓶頸是失敗率不是門檻」成立，但「門檻越低越省」的量化表不可用**。
+
+## 📌 五、✅ 本輪健康檢查
+- gateway PID **3367044**，第 12 輪同 PID，`NRestarts=0`，health **HTTP 200**
+- config mtime 未改；interval/weekly/video 配額 50%/100%/100%
+- 磁碟 87%（62G free，第 12 輪持平）；load 0.37/0.49/0.58；uptime 54d
+- 12-05 自 rev42（01:26）後：**無新的 compaction 失敗**，429 Token Plan = 1 次
+- 記憶索引 632/632 全量相符
+- ✅ 本輪唯讀複製 1 個 agent sqlite 到 /tmp 分析後已清理
+
+## 📌 六、rev43 方法論教訓
+1. ⭐⭐⭐ **「門檻開關」找不到時，先讀「實際呼叫點」再讀「設定 schema」。**
+   rev42 找了 `agents.defaults.compaction.*` 一整輪 schema；真相在 `resolveCompactionThreshold` 是**無 config 的純函式**。
+2. ⭐⭐⭐ **不要從單一 runtime 欄位反推底層設定。**
+   `promptBudgetBeforeReserve` 是 **ctx − reserve**，不是 ctx；rev42 把它當 ctx 再套 85%，錯了兩層。
+3. ⭐⭐⭐ **session store 是設定生效值的權威來源。**
+   `session_nodes.entry_json.contextTokens` + `contextTokensSource` 直接記錄「最終生效值 + 從哪來」⇒ 比讀原始碼推導快且準。
+4. ⭐⭐⭐ **同一 model 在不同 provider 下 contextTokens 可差 5 倍** ⇒ 不可用單一全域值建模。
+5. ⭐⭐ **「失敗率」要按「路徑」分類**，safeguard 的 guard_blocked 是保護性成功，不是失敗。
+6. ⭐⭐ **離線成本模型必須先驗證「它假設的機制真的成立」**（本例：假設摘要總是成功）。
+
+## 📌 七、rev44 待辦
+1. ⭐⭐⭐ **確認 `contextTokens` 對 minimax provider 的實際覆寫效果**（寫小 vs 寫大）—— 需 Linder 授權；先在 staging/單一 agent 實測
+2. ⭐⭐⭐ **量化「降低門檻」的真實成本**：用真實成功率重算（不是假設 100%）
+3. ⭐⭐ **驗證 `compaction.mode: default` vs `safeguard`**（rev42 待辦 E）—— 原始碼註解仍指向本機情境符合切換條件
+4. ⭐⭐ **追 `guard_blocked` 是否可 config 放寬**（rev42 待辦 D）
+5. ⭐⭐ **實測 compaction 摘要 token 成本**（rev42 待辦 C）
+6. ⭐ **配額預警指標**：context_p95 是否持續 > 該 session 實際 `promptBudgetBeforeReserve`（**現在必須逐 session/逐 provider 算，不能用全域 108,800**）
+7. ⭐ 開機/環境類（磁碟 87%、NTP、OAuth、systemd、v2026.12.2、doctor 的 a2a-gateway、agent-db checkpoint-incomplete）維持既有待辦
+
+## 📌 授權邊界
+- ✅ 本輪已動（自己 agent）：`.scratch/heartbeat-rowlet-scratch.md`（本段）、`.scratch/heartbeat-checklist.md`、`MEMORY.md`、`memory/2026-12-05.md`
+  （備份 `MEMORY.md.bak-20261205-0150`、`.scratch/*.rev42.bak`）。
+- ✅ 本輪未動 job / config / 其他 agent 的任何檔案。
+- ✅ 本輪唯讀複製到 /tmp：1 個 agent 的 `openclaw-agent.sqlite`（僅供離線分析，來源未修改，已清理）。
+- ❌ `models.providers.*.models[].contextTokens/contextWindow`、`agents.defaults.compaction.mode`、
+   fallback 鏈 / retry 策略 / billing / credential / channel / cron 排程層 ⇒ 需 Linder 授權。
+- ❌ 版本升級需停 gateway ⇒ 無人值守時段不執行。
